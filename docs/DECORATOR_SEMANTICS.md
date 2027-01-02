@@ -320,6 +320,8 @@ comes from:
 | `json_body` | The body | A class, `Int32`, or a list of a class, `String`, `Boolean`, `Int32`, `Int64`, `UInt64` or `Float64` |
 | `form_body` | The texts of a form, `application/x-www-form-urlencoded` or `multipart/form-data` | A class with only public fields, or `HTTPFormData` |
 | `form_file` | The files of a `multipart/form-data` body with the name of `key` | `HTTPMultipartPart`, or a class made of one |
+| `form_file_on_disk` | The same, in temporary files that last as long as the request | As `form_file` |
+| `form_file_live` | The file with that name, which the handler reads while it arrives | `HTTPMultipartPart`, or a class made of one, with or without `?` |
 | `body` | The body as it was sent, of any media type | `String`, which has to be UTF-8, or `Array<Byte>` |
 | `dependency` | A provider | Its class |
 | `request` | The request that the last `"before"` step passes on | `HTTPRequest` |
@@ -366,8 +368,16 @@ The three kinds of body can be optional. With `T?` the parameter is null when th
 request has no body, and also for the JSON `null`; with a default value it has
 that one. A body that is there and is not valid is still rejected.
 
-The files of a form go in their own parameters, with `form_file`. The type says
-how many there can be:
+The files of a form go in their own parameters, with `form_file`,
+`form_file_on_disk` or `form_file_live`. A route with one of the last two gets its
+body while it arrives, once its `"before"` steps have passed, and only what stays
+in memory has the limit of 16 MB. The `route_metadata` with the name
+`http.body_limit` and one value, a number of bytes, is the largest body of the
+route in place of the one of the server; it can be above 16 MB only with files
+on disk or a live one. A route has one live file at most, and what the form has
+after it is not read. The `route_metadata` `http.file_folders` has pairs of a file
+on disk and the folder where it goes instead of the temporary directory; it stays
+there when the answer has a status below 400. The type says how many files there can be:
 
 | Type | Files with that name |
 |---|---|

@@ -130,6 +130,18 @@ share class HTTPHeaders {
         };
     }
 
+    // The size of a body that the program produces, for `HTTPBody.Stream`. It is
+    // sent as `Content-Length`, which some services require; without it HTTP/1.1
+    // sends chunks. A producer that gives more or less than `size` ends the
+    // request with `HTTPError.Protocol`.
+    declare_body_size(size: UInt64): Void {
+        mut others = this.fields.filter(
+            (field: HTTPHeaderField): Boolean => field.name() != "content-length",
+        );
+        others.add(HTTPHeaderField("content-length", size.to_string()));
+        this.fields = others;
+    }
+
     get(name: String): String? {
         mut values = this.get_all(name);
         if values.length == 0 { return null; }
@@ -167,6 +179,11 @@ share class HTTPHeaders {
             mut content_metadata = name == "content-type" || name == "content-encoding"
             || name == "content-language" || name == "content-location"
             || name == "content-digest" || name == "repr-digest" || name == "digest";
+            if name == "content-length" {
+                // `add` does not accept it: only `declare_body_size` writes it.
+                if preserve_body { copy.fields.add(field); }
+                continue;
+            }
             if (same_origin || ! credentials) &&(preserve_body || ! content_metadata) {
                 if is_sensitive { _ = copy.add_sensitive(name, field.value()); }
                 else { _ = copy.add(name, field.value()); }
@@ -439,6 +456,10 @@ share enum HTTPError {
     KeyMismatch,
     // Another program, or another listener, has the port.
     AddressInUse,
+    // A file of a form could not be kept on disk.
+    Storage,
+    // The bodies that a server has in memory leave no room for another one.
+    Overloaded,
 }
 
 share enum HTTPStreamChunk {
@@ -1760,6 +1781,11 @@ share class HTTPResponse {
         return HTTPResponse.read_chunk_native(this.stream_handle, max_bytes);
     }
 
+    // For `HTTPUpload`.
+    static _read_body(handle: UInt64, max_bytes: UInt64): HTTPStreamChunk {
+        return HTTPResponse.read_chunk_native(handle, max_bytes);
+    }
+
     // Reads one complete event from a text/event-stream response. Success is
     // flattened to four fields for the managed wrapper below; an empty list
     // marks end-of-stream.
@@ -2831,7 +2857,7 @@ share class HTTPRequest {
     private inmut target_value: String;
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
-    private inmut client_value: String;
+    private mut client_value: String;
     // Why the server did not keep the body.
     private mut refusal_value: String?;
     private mut scope_value: HTTPRequestScope?;
@@ -2845,7 +2871,7 @@ share class HTTPRequest {
     private mut has_steps: Boolean;
     private mut route_steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
     // The parts of the body, once a parameter of the route asked for them.
-    private mut multipart_value: HTTPMultipartData?;
+    private mut multipart_value: HTTPForm?;
 
     private construct(
         method: String,
@@ -3048,6 +3074,45 @@ share class HTTPRequest {
         return this.client_value;
     }
 
+    // For a server that is reached only through `proxies` of them, such as the
+    // load balancer of a cloud: `client_address()` is then the one that the first
+    // of them saw. Each proxy adds to the end of `X-Forwarded-For` who called it,
+    // and the client can write anything before, so it is counted from the end.
+    // Without that many addresses nothing changes.
+    trust_proxies(proxies: UInt64 = 1): Void {
+        mut seen: List<String> = List();
+        match this.header_values("x-forwarded-for") {
+            Error(_) => { return; }
+            Ok(lines) => {
+                for line in lines {
+                    for address in line.split(",") { seen.add(address); }
+                }
+            }
+        }
+        if proxies == 0 || seen.length < proxies { return; }
+        inmut address = HTTPRequest._address_in(seen[seen.length - proxies].trim());
+        if address != "" { this.client_value = address; }
+    }
+
+    // `203.0.113.7`, `203.0.113.7:4711`, `2001:db8::7` or `[2001:db8::7]:4711`
+    // without the port, and nothing when it is not an address.
+    static _address_in(text: String): String {
+        mut address = text;
+        if text.starts_with("[") {
+            address = text.split("]")[0].replace("[", "");
+        } else if text.contains(".") && text.split(":").length == 2 {
+            address = text.split(":")[0];
+        }
+        if address.length < 2 || address.length > 45 { return ""; }
+        if !address.contains(".") && !address.contains(":") { return ""; }
+        for code in address.bytes() {
+            inmut is_digit = code >= 48 && code <= 58;
+            inmut is_letter = (code >= 97 && code <= 102) || (code >= 65 && code <= 70);
+            if !is_digit && !is_letter && code != 46 { return ""; }
+        }
+        return address;
+    }
+
     // Never the query values, headers, cookies or body.
     #override to_string(): String {
         mut shown: String = this.path();
@@ -3079,16 +3144,25 @@ share class HTTPRequest {
 
     // The parts of a form with files. Several parameters can ask for them, and
     // the body is read once.
-    _multipart(): Result<HTTPMultipartData, HTTPError> {
+    _multipart(): Result<HTTPForm, HTTPError> {
         inmut known = this.multipart_value;
         if known != null { return Ok(known); }
-        return match HTTPMultipartData.parse(this) {
-            Error(error) => Error<HTTPMultipartData, HTTPError>(error);
+        return match HTTPForm.read(this) {
+            Error(error) => Error<HTTPForm, HTTPError>(error);
             Ok(parts) => {
                 this.multipart_value = parts;
-                Ok<HTTPMultipartData, HTTPError>(parts)
+                Ok<HTTPForm, HTTPError>(parts)
             }
         };
+    }
+
+    // Whether the client sent a body, which the server may not have received yet.
+    _has_body(): Boolean { return this.body_value.length != 0 || HTTPUpload._pending() != ""; }
+
+    // The answer of a route that cannot read its form.
+    _refuse_form(error: HTTPError, name: String): HTTPResponse {
+        inmut status = HTTPUpload._status(error);
+        return this._reject(status, "body", name, HTTPUpload._message(status));
     }
 
     // The texts of a form, with files or without them.
@@ -3096,7 +3170,7 @@ share class HTTPRequest {
         if this._media_type() != "multipart/form-data" { return HTTPFormData.parse(this); }
         return match this._multipart() {
             Error(error) => Error<HTTPFormData, HTTPError>(error);
-            Ok(parts) => parts._texts();
+            Ok(form) => form.texts();
         };
     }
 
@@ -3104,7 +3178,7 @@ share class HTTPRequest {
     _form_files(name: String): Result<List<HTTPMultipartPart>, HTTPError> {
         return match this._multipart() {
             Error(error) => Error<List<HTTPMultipartPart>, HTTPError>(error);
-            Ok(parts) => Ok<List<HTTPMultipartPart>, HTTPError>(parts._files(name));
+            Ok(form) => Ok<List<HTTPMultipartPart>, HTTPError>(form.files(name));
         };
     }
 
@@ -3540,6 +3614,8 @@ share class HTTPMultipartPart {
     private inmut body_value: Array<Byte>;
     private inmut uploads: List<UInt64>;
     private inmut index: UInt64;
+    private inmut stored: HTTPStoredFile?;
+    private inmut live: HTTPUploadPart?;
 
     private construct(
         name: String,
@@ -3548,6 +3624,8 @@ share class HTTPMultipartPart {
         body: Array<Byte>,
         uploads: List<UInt64>,
         index: UInt64,
+        stored: HTTPStoredFile? = null,
+        live: HTTPUploadPart? = null,
     ) {
         this.name_value = name;
         this.filename_value = filename;
@@ -3555,12 +3633,75 @@ share class HTTPMultipartPart {
         this.body_value = body;
         this.uploads = uploads;
         this.index = index;
+        this.stored = stored;
+        this.live = live;
+    }
+
+    // For the form of a request: a part whose bytes are not in memory, or that
+    // the server received apart from the others.
+    static _of(
+        part: HTTPUploadPart,
+        body: Array<Byte>,
+        stored: HTTPStoredFile?,
+        live: HTTPUploadPart?,
+    ): HTTPMultipartPart {
+        inmut uploads: List<UInt64> = [part.filename() == null ? (0 as UInt64) : (1 as UInt64)];
+        return HTTPMultipartPart(
+            part.name(),
+            part.filename(),
+            part.content_type(),
+            body,
+            uploads,
+            0,
+            stored,
+            live,
+        );
     }
 
     name(): String { return this.name_value; }
     filename(): String? { return this.filename_value; }
     content_type(): String? { return this.content_type_value; }
-    bytes(): Array<Byte> { return this.body_value; }
+
+    // The whole content. Of a file on disk, it brings it to memory; of one that
+    // is still arriving, it is empty.
+    bytes(): Array<Byte> {
+        inmut stored = this.stored;
+        if stored != null { return stored._bytes(); }
+        return this.body_value;
+    }
+
+    // How many bytes it has, or null while it is still arriving.
+    size(): UInt64? {
+        if this.live != null { return null; }
+        inmut stored = this.stored;
+        if stored != null { return stored.size(); }
+        return this.body_value.length;
+    }
+
+    // Where the file is while the request lasts, if its route keeps it on disk.
+    // The program can read it, and move it with `File.move`, without a
+    // permission for this path.
+    temporary_path(): String? {
+        inmut stored = this.stored;
+        if stored != null { return stored.path(); }
+        return null;
+    }
+
+    // Reads the part from its start, once. This is the only way to read one that
+    // is still arriving.
+    stream(): HTTPUploadPart {
+        inmut live = this.live;
+        if live != null { return live; }
+        return HTTPUploadPart._of(
+            null,
+            0,
+            this.name_value,
+            this.filename_value,
+            this.content_type_value,
+            this.body_value,
+            this.stored,
+        );
+    }
 
     // Whether the part is a file: it has a filename, which can be empty.
     has_temporary_upload(): Boolean { return this.uploads[this.index] != 0; }
@@ -3571,6 +3712,9 @@ share class HTTPMultipartPart {
         inmut state = this.uploads[this.index];
         if state == 0 { return HTTPStreamChunk.Error(HTTPError.Protocol); }
         if state == 2 { return HTTPStreamChunk.Error(HTTPError.BodyConsumed); }
+        if this.live != null { return HTTPStreamChunk.Error(HTTPError.InvalidArgument); }
+        inmut stored = this.stored;
+        if stored != null { return stored.read(offset, max_bytes); }
         inmut size = this.body_value.length;
         if max_bytes == 0 || max_bytes > 65536 || offset > size {
             return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
@@ -3637,34 +3781,6 @@ share class HTTPMultipartData {
         };
     }
 
-    // The files with this name. An input that nobody filled is sent without a
-    // name of file and without content.
-    _files(name: String): List<HTTPMultipartPart> {
-        mut found: List<HTTPMultipartPart> = List();
-        for mut index: UInt64 = 0; index < this.names.length; index++ {
-            inmut is_empty = this.filenames[index] == "" && this.bodies[index].length == 0;
-            if this.filename_present[index] && this.names[index] == name && !is_empty {
-                inmut part = this.part(index as Int32);
-                if part != null { found.add(part); }
-            }
-        }
-        return found;
-    }
-
-    // The parts that are not files.
-    _texts(): Result<HTTPFormData, HTTPError> {
-        mut fields: List<String> = List();
-        for mut index: UInt64 = 0; index < this.names.length; index++ {
-            if !this.filename_present[index] {
-                match HTTPRequest._text_of(this.bodies[index]) {
-                    Error(error) => { return Error(error); }
-                    Ok(text) => { fields.add(this.names[index]); fields.add(text); }
-                }
-            }
-        }
-        return Ok(HTTPFormData._of(fields));
-    }
-
     part_count(): UInt64 { return this.names.length; }
 
     part(index: Int32): HTTPMultipartPart? {
@@ -3712,6 +3828,452 @@ share class HTTPMultipartData {
 
     private static parse_error(error: HTTPError): Result<HTTPMultipartData, HTTPError> {
         return Error(error);
+    }
+}
+
+// What a route of `HTTPRouter.route_upload` receives: the parts of a form, one
+// after the other, while they arrive. Only what is being read is in memory, and
+// a slow reader slows the client down.
+share class HTTPUpload {
+    // 0 when the whole body is in `buffered`.
+    private inmut handle: UInt64;
+    private inmut buffered: HTTPMultipartData?;
+    // How many parts were asked for. Only the last one can be read.
+    private mut asked: UInt64;
+
+    private construct(handle: UInt64, buffered: HTTPMultipartData?) {
+        this.handle = handle;
+        this.buffered = buffered;
+        this.asked = 0;
+    }
+
+    // The number of the body that the request of this task has not received yet,
+    // or an empty text.
+    static _pending(): String {
+        mut data: Array<Byte> = Array(0);
+        return match HTTPValueNative.client_operation_native(26, 0, "", data) {
+            Ok(value) => value;
+            Error(_) => "";
+        };
+    }
+
+    // For the router: the body of the request that this task is answering. A
+    // request of `HTTPRequest.create` has it whole.
+    static _of(request: HTTPRequest, max_body_bytes: UInt64): Result<HTTPUpload, HTTPError> {
+        match UInt64.parse(HTTPUpload._pending()) {
+            Ok(handle) => { return Ok(HTTPUpload(handle, null)); }
+            Error(_) => {}
+        }
+        if request.body().length > max_body_bytes { return Error(HTTPError.BodyTooLarge); }
+        return match HTTPMultipartData.parse(request) {
+            Error(error) => Error<HTTPUpload, HTTPError>(error);
+            Ok(parts) => Ok<HTTPUpload, HTTPError>(HTTPUpload(0, parts));
+        };
+    }
+
+    // For the router, before it serves.
+    static _announce(routes: String): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(25, 0, routes, data);
+    }
+
+    // For the router, before it serves: asks for the permission to write in the
+    // folder, so that no request waits for an answer, and creates it.
+    static _prepare(owner: String, folder: String): Void {
+        mut data: Array<Byte> = Array(0);
+        inmut asked = owner + HTTPValueNative.separator(31) + folder;
+        _ = HTTPValueNative.client_operation_native(32, 0, asked, data);
+    }
+    // A name for the one that is declaring a route.
+    static _owner(): String {
+        mut data: Array<Byte> = Array(0);
+        return match HTTPValueNative.client_operation_native(33, 0, "", data) {
+            Ok(name) => name;
+            Error(_) => "";
+        };
+    }
+
+    // Waits for the next part, past what was not read of the current one. Null
+    // after the last one.
+    next_part(): Result<HTTPUploadPart?, HTTPError> {
+        inmut index = this.asked;
+        this.asked += 1;
+        inmut buffered = this.buffered;
+        if buffered != null {
+            inmut part = buffered.part(index as Int32);
+            if part == null { return Ok<HTTPUploadPart?, HTTPError>(null); }
+            return Ok<HTTPUploadPart?, HTTPError>(HTTPUploadPart._of(
+                this,
+                this.asked,
+                part.name(),
+                part.filename(),
+                part.content_type(),
+                part.bytes(),
+            ));
+        }
+        mut data: Array<Byte> = Array(0);
+        return match HTTPValueNative.client_operation_native(27, this.handle, "", data) {
+            Error(error) => Error<HTTPUploadPart?, HTTPError>(error);
+            Ok(text) => {
+                inmut fields = text.split(HTTPValueNative.separator(31));
+                if fields.length != 3 {
+                    Ok<HTTPUploadPart?, HTTPError>(null)
+                } else {
+                    Ok<HTTPUploadPart?, HTTPError>(HTTPUploadPart._of(
+                        this,
+                        this.asked,
+                        fields[0],
+                        HTTPUpload.optional(fields[1]),
+                        HTTPUpload.optional(fields[2]),
+                        data,
+                    ))
+                }
+            }
+        };
+    }
+
+    private static optional(text: String): String? {
+        if text == "" { return null; }
+        return text.substring(1, text.length);
+    }
+
+    _is_current(asked: UInt64): Boolean { return this.asked == asked; }
+    _is_buffered(): Boolean { return this.buffered != null; }
+    _read(max_bytes: UInt64): HTTPStreamChunk {
+        return HTTPResponse._read_body(this.handle, max_bytes);
+    }
+    // What is left of the current part, if it is not more than `most`.
+    _read_whole(most: UInt64): HTTPStreamChunk {
+        return HTTPResponse._read_body(this.handle + 2305843009213693952, most);
+    }
+    _store(folder: String): Result<HTTPStoredFile, HTTPError> {
+        mut data: Array<Byte> = Array(0);
+        return HTTPStoredFile._described(
+            HTTPValueNative.client_operation_native(28, this.handle, folder, data),
+        );
+    }
+
+    // For the router: the status of the answer when a handler gives an error.
+    static _status(error: HTTPError): Int32 {
+        return match error {
+            HTTPError.BodyTooLarge => 413;
+            HTTPError.TooManyParts => 413;
+            HTTPError.Timeout => 408;
+            HTTPError.Protocol => 400;
+            HTTPError.Transport => 400;
+            HTTPError.InvalidText => 400;
+            HTTPError.Storage => 507;
+            HTTPError.Overloaded => 503;
+            _ => 500;
+        };
+    }
+    static _message(status: Int32): String {
+        return match status {
+            413 => "Request body too large";
+            408 => "Request body timed out";
+            400 => "Invalid form";
+            507 => "The file could not be stored";
+            503 => "Too many request bodies at the same time";
+            _ => "Internal Server Error";
+        };
+    }
+}
+
+// One part of an `HTTPUpload`. `filename()` is what the client wrote, and never
+// a path.
+share class HTTPUploadPart {
+    private inmut upload: HTTPUpload?;
+    private inmut asked: UInt64;
+    private inmut name_value: String;
+    private inmut filename_value: String?;
+    private inmut content_type_value: String?;
+    private inmut body: Array<Byte>;
+    private inmut stored: HTTPStoredFile?;
+    private mut offset: UInt64;
+
+    private construct(
+        upload: HTTPUpload?,
+        asked: UInt64,
+        name: String,
+        filename: String?,
+        content_type: String?,
+        body: Array<Byte>,
+        stored: HTTPStoredFile? = null,
+    ) {
+        this.upload = upload;
+        this.asked = asked;
+        this.name_value = name;
+        this.filename_value = filename;
+        this.content_type_value = content_type;
+        this.body = body;
+        this.stored = stored;
+        this.offset = 0;
+    }
+
+    static _of(
+        upload: HTTPUpload?,
+        asked: UInt64,
+        name: String,
+        filename: String?,
+        content_type: String?,
+        body: Array<Byte>,
+        stored: HTTPStoredFile? = null,
+    ): HTTPUploadPart {
+        return HTTPUploadPart(upload, asked, name, filename, content_type, body, stored);
+    }
+
+    name(): String { return this.name_value; }
+    filename(): String? { return this.filename_value; }
+    content_type(): String? { return this.content_type_value; }
+
+    // Writes the part to a file that lasts as long as the request: a temporary
+    // one, or one of `folder` with a name that nobody else has. Nothing of it can
+    // have been read before.
+    store(folder: String = ""): Result<HTTPStoredFile, HTTPError> {
+        inmut stored = this.stored;
+        if stored != null { return Ok(stored); }
+        inmut upload = this.upload;
+        if this.offset > 0 { return Error(HTTPError.BodyConsumed); }
+        if upload == null { return HTTPStoredFile._of_bytes(this.body, folder); }
+        if !upload._is_current(this.asked) { return Error(HTTPError.BodyConsumed); }
+        if upload._is_buffered() { return HTTPStoredFile._of_bytes(this.body, folder); }
+        return upload._store(folder);
+    }
+
+    // For the form of a request.
+    _read_whole(most: UInt64): HTTPStreamChunk {
+        inmut upload = this.upload;
+        if upload != null && !upload._is_buffered() { return upload._read_whole(most); }
+        if this.body.length > most { return HTTPStreamChunk.Error(HTTPError.BodyTooLarge); }
+        return HTTPStreamChunk.Bytes(this.body);
+    }
+
+    // Waits for the next bytes of this part, 64 KiB at most. Once the next part
+    // was asked for, this one cannot be read.
+    read(max_bytes: UInt64 = 65536): HTTPStreamChunk {
+        if max_bytes == 0 || max_bytes > 65536 {
+            return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
+        }
+        inmut stored = this.stored;
+        if stored != null {
+            inmut chunk = stored.read(this.offset, max_bytes);
+            match chunk {
+                HTTPStreamChunk.Bytes(bytes) => { this.offset += bytes.length; }
+                _ => {}
+            }
+            return chunk;
+        }
+        inmut upload = this.upload;
+        if upload != null {
+            if !upload._is_current(this.asked) {
+                return HTTPStreamChunk.Error(HTTPError.BodyConsumed);
+            }
+            if !upload._is_buffered() { return upload._read(max_bytes); }
+        }
+        mut length = this.body.length - this.offset;
+        if length == 0 { return HTTPStreamChunk.End; }
+        if length > max_bytes { length = max_bytes; }
+        mut chunk: Array<Byte> = Array(length);
+        mut at: UInt64 = 0;
+        while at < length {
+            chunk[at] = this.body[this.offset + at];
+            at += 1;
+        }
+        this.offset += length;
+        return HTTPStreamChunk.Bytes(chunk);
+    }
+}
+
+// A file of a form, on disk while its request lasts. It goes away when the
+// request ends, also if it fails, unless the program moves it: with
+// `File.move(Path.of(stored.path()), destination, replace: false)`, which needs
+// a permission only for the destination.
+share class HTTPStoredFile {
+    private inmut handle: UInt64;
+    private inmut size_value: UInt64;
+    private inmut path_value: String;
+
+    private construct(handle: UInt64, size: UInt64, path: String) {
+        this.handle = handle;
+        this.size_value = size;
+        this.path_value = path;
+    }
+
+    static _of_bytes(body: Array<Byte>, folder: String): Result<HTTPStoredFile, HTTPError> {
+        return HTTPStoredFile._described(
+            HTTPValueNative.client_operation_native(29, 0, folder, body),
+        );
+    }
+
+    static _described(found: Result<String, HTTPError>): Result<HTTPStoredFile, HTTPError> {
+        return match found {
+            Error(error) => Error<HTTPStoredFile, HTTPError>(error);
+            Ok(text) => {
+                inmut fields = text.split(HTTPValueNative.separator(31));
+                Ok<HTTPStoredFile, HTTPError>(HTTPStoredFile(
+                    HTTPStoredFile.number(fields[0]),
+                    HTTPStoredFile.number(fields[1]),
+                    fields[2],
+                ))
+            }
+        };
+    }
+
+    private static number(text: String): UInt64 {
+        return match UInt64.parse(text) { Ok(value) => value; Error(_) => 0 as UInt64; };
+    }
+
+    path(): String { return this.path_value; }
+    size(): UInt64 { return this.size_value; }
+
+    // Leaves the file where it is when the request ends, if the program chose its
+    // folder. A temporary one still goes away.
+    keep(): Void { HTTPStoredFile._keep(this.handle); }
+
+    // With 0, every file that the current request has.
+    static _keep(handle: UInt64): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(31, handle, "", data);
+    }
+
+    _bytes(): Array<Byte> {
+        mut none: Array<Byte> = Array(0);
+        return match HTTPResponse._read_body(this.handle + 2305843009213693952, this.size_value) {
+            HTTPStreamChunk.Bytes(bytes) => bytes;
+            _ => none;
+        };
+    }
+
+    // The bytes from `offset`, 64 KiB at most.
+    read(offset: UInt64, max_bytes: UInt64 = 65536): HTTPStreamChunk {
+        if max_bytes == 0 || max_bytes > 65536 || offset > this.size_value {
+            return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
+        }
+        if offset == this.size_value { return HTTPStreamChunk.End; }
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(30, 0, offset.to_string(), data);
+        return HTTPResponse._read_body(this.handle, max_bytes);
+    }
+}
+
+// The form of a request, for the generated code of a route: in memory, except
+// the files that the route keeps on disk and the one that it reads while it
+// arrives.
+class HTTPForm {
+    private inmut parts: List<HTTPMultipartPart>;
+
+    private construct(parts: List<HTTPMultipartPart>) { this.parts = parts; }
+
+    static read(request: HTTPRequest): Result<HTTPForm, HTTPError> {
+        inmut route = request.route();
+        mut on_disk: List<String> = List();
+        mut live: List<String> = List();
+        // The name of a file, and the folder that the program chose for it.
+        mut folders: List<String> = List();
+        if route != null {
+            inmut chosen = route.metadata(HTTPRouteHandler._folders());
+            if chosen != null { folders = chosen; }
+            inmut found = route.metadata(HTTPRouteHandler._on_disk());
+            if found != null { on_disk = found; }
+            inmut read = route.metadata(HTTPRouteHandler._live());
+            if read != null { live = read; }
+        }
+        if on_disk.length == 0 && live.length == 0 {
+            return match HTTPMultipartData.parse(request) {
+                Error(error) => Error<HTTPForm, HTTPError>(error);
+                Ok(data) => {
+                    mut parts: List<HTTPMultipartPart> = List();
+                    mut index: Int32 = 0;
+                    while (index as UInt64) < data.part_count() {
+                        inmut part = data.part(index);
+                        if part != null { parts.add(part); }
+                        index += 1;
+                    }
+                    Ok<HTTPForm, HTTPError>(HTTPForm(parts))
+                }
+            };
+        }
+        return match HTTPUpload._of(request, 16777216) {
+            Error(error) => Error<HTTPForm, HTTPError>(error);
+            Ok(upload) => HTTPForm.receive(upload, on_disk, live, folders);
+        };
+    }
+
+    private static receive(
+        upload: HTTPUpload,
+        on_disk: List<String>,
+        live: List<String>,
+        folders: List<String>,
+    ): Result<HTTPForm, HTTPError> {
+        mut parts: List<HTTPMultipartPart> = List();
+        inmut none: Array<Byte> = Array(0);
+        // What all the parts in memory can have left.
+        mut left: UInt64 = 16777216;
+        while true {
+            match upload.next_part() {
+                Error(error) => { return Error(error); }
+                Ok(part) => {
+                    if part == null { return Ok(HTTPForm(parts)); }
+                    inmut is_file = part.filename() != null;
+                    // An input that nobody filled has no name of file.
+                    if is_file && (part.filename() ?? "") != "" && live.contains(part.name()) {
+                        // What comes after it cannot be read before it.
+                        parts.add(HTTPMultipartPart._of(part, none, null, part));
+                        return Ok(HTTPForm(parts));
+                    }
+                    if is_file && on_disk.contains(part.name()) {
+                        mut folder = "";
+                        mut index: UInt64 = 0;
+                        while index + 1 < folders.length {
+                            if folders[index] == part.name() { folder = folders[index + 1]; }
+                            index += 2;
+                        }
+                        match part.store(folder) {
+                            Ok(stored) => {
+                                parts.add(HTTPMultipartPart._of(part, none, stored, null));
+                            }
+                            Error(error) => { return Error(error); }
+                        }
+                        continue;
+                    }
+                    match part._read_whole(left) {
+                        HTTPStreamChunk.Bytes(bytes) => {
+                            left -= bytes.length;
+                            parts.add(HTTPMultipartPart._of(part, bytes, null, null));
+                        }
+                        HTTPStreamChunk.End => {}
+                        HTTPStreamChunk.Error(error) => { return Error(error); }
+                    }
+                }
+            }
+        }
+        return Ok(HTTPForm(parts));
+    }
+
+    // The files with this name. An input that nobody filled is sent without a
+    // name of file and without content.
+    files(name: String): List<HTTPMultipartPart> {
+        mut found: List<HTTPMultipartPart> = List();
+        for part in this.parts {
+            inmut filename = part.filename();
+            if filename != null && part.name() == name {
+                if filename != "" || (part.size() ?? 1) != 0 { found.add(part); }
+            }
+        }
+        return found;
+    }
+
+    // The parts that are not files.
+    texts(): Result<HTTPFormData, HTTPError> {
+        mut fields: List<String> = List();
+        for part in this.parts {
+            if part.filename() != null { continue; }
+            match HTTPRequest._text_of(part.bytes()) {
+                Error(error) => { return Error(error); }
+                Ok(text) => { fields.add(part.name()); fields.add(text); }
+            }
+        }
+        return Ok(HTTPFormData._of(fields));
     }
 }
 
@@ -4178,6 +4740,7 @@ share class HTTPServerOptions {
     private inmut response_queue_bytes: UInt64;
     private inmut drain_timeout: UInt64;
     private inmut header_timeout: UInt64;
+    private inmut idle_timeout: UInt64;
 
     private construct(
         connections: UInt64,
@@ -4188,6 +4751,7 @@ share class HTTPServerOptions {
         queued_response_bytes: UInt64,
         drain_timeout_ms: UInt64,
         header_timeout_ms: UInt64,
+        idle_timeout_ms: UInt64,
     ) {
         this.connection_limit = connections;
         this.handshake_limit = handshakes;
@@ -4197,17 +4761,19 @@ share class HTTPServerOptions {
         this.response_queue_bytes = queued_response_bytes;
         this.drain_timeout = drain_timeout_ms;
         this.header_timeout = header_timeout_ms;
+        this.idle_timeout = idle_timeout_ms;
     }
 
     static create(
-        max_connections: UInt64 = 128,
+        max_connections: UInt64 = 1024,
         max_handshakes: UInt64 = 16,
         max_requests: UInt64 = 65536,
-        max_handler_tasks: UInt64 = 128,
+        max_handler_tasks: UInt64 = 1024,
         max_streams_per_connection: UInt64 = 16,
         max_queued_response_bytes: UInt64 = 67108864,
         drain_timeout_ms: UInt64 = 30000,
         header_timeout_ms: UInt64 = 10000,
+        idle_timeout_ms: UInt64 = 75000,
     ): Result<HTTPServerOptions, HTTPError> {
         if max_connections < 1 || max_connections > 1024 ||
         max_handshakes < 1 || max_handshakes > 256 ||
@@ -4216,7 +4782,8 @@ share class HTTPServerOptions {
         max_streams_per_connection < 1 || max_streams_per_connection > 1024 ||
         max_queued_response_bytes < 65536 || max_queued_response_bytes > 134217728 ||
         drain_timeout_ms > 3600000 ||
-        header_timeout_ms < 1 || header_timeout_ms > 3600000 {
+        header_timeout_ms < 1 || header_timeout_ms > 3600000 ||
+        idle_timeout_ms < 1 || idle_timeout_ms > 3600000 {
             return Error<HTTPServerOptions, HTTPError>(HTTPError.InvalidArgument);
         }
         return Ok<HTTPServerOptions, HTTPError>(HTTPServerOptions(
@@ -4228,11 +4795,12 @@ share class HTTPServerOptions {
             max_queued_response_bytes,
             drain_timeout_ms,
             header_timeout_ms,
+            idle_timeout_ms,
         ));
     }
 
     static defaults(): HTTPServerOptions {
-        return HTTPServerOptions(128, 16, 65536, 128, 16, 67108864, 30000, 10000);
+        return HTTPServerOptions(1024, 16, 65536, 1024, 16, 67108864, 30000, 10000, 75000);
     }
 
     max_connections(): UInt64 { return this.connection_limit; }
@@ -4243,6 +4811,15 @@ share class HTTPServerOptions {
     max_queued_response_bytes(): UInt64 { return this.response_queue_bytes; }
     drain_timeout_ms(): UInt64 { return this.drain_timeout; }
     header_timeout_ms(): UInt64 { return this.header_timeout; }
+    // How long a connection stays open between two requests. It is longer than the
+    // 60 seconds that load balancers usually keep theirs, so that a server never
+    // closes one that is about to be used.
+    idle_timeout_ms(): UInt64 { return this.idle_timeout; }
+    // For the server, right before it starts.
+    _keep_connections(): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(34, 0, this.idle_timeout.to_string(), data);
+    }
 }
 
 // What a serving call accepts from each request and gives its handler. The
@@ -4254,6 +4831,7 @@ share class HTTPServerLimits {
     private inmut body_byte_limit: UInt64;
     private inmut part_limit: UInt64;
     private inmut handler_time: UInt64;
+    private inmut body_memory: UInt64;
     private inmut forwards_refusals: Boolean;
 
     private construct(
@@ -4262,6 +4840,7 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        body_memory_bytes: UInt64,
         forwards_refusals: Boolean = false,
     ) {
         this.header_byte_limit = header_bytes;
@@ -4269,6 +4848,7 @@ share class HTTPServerLimits {
         this.body_byte_limit = body_bytes;
         this.part_limit = multipart_parts;
         this.handler_time = handler_timeout_ms;
+        this.body_memory = body_memory_bytes;
         this.forwards_refusals = forwards_refusals;
     }
 
@@ -4278,12 +4858,14 @@ share class HTTPServerLimits {
         max_body_bytes: UInt64 = 16777216,
         max_multipart_parts: UInt64 = 256,
         handler_timeout_ms: UInt64 = 30000,
+        max_body_memory_bytes: UInt64 = 268435456,
     ): Result<HTTPServerLimits, HTTPError> {
         if max_header_bytes < 1 || max_header_bytes > 65536 ||
         max_header_count < 1 || max_header_count > 256 ||
         max_body_bytes > 16777216 ||
         max_multipart_parts < 1 || max_multipart_parts > 256 ||
-        handler_timeout_ms < 1 || handler_timeout_ms > 3600000 {
+        handler_timeout_ms < 1 || handler_timeout_ms > 3600000 ||
+        max_body_memory_bytes < 1048576 || max_body_memory_bytes > 1099511627776 {
             return Error<HTTPServerLimits, HTTPError>(HTTPError.InvalidArgument);
         }
         return Ok<HTTPServerLimits, HTTPError>(HTTPServerLimits(
@@ -4292,11 +4874,12 @@ share class HTTPServerLimits {
             max_body_bytes,
             max_multipart_parts,
             handler_timeout_ms,
+            max_body_memory_bytes,
         ));
     }
 
     static defaults(): HTTPServerLimits {
-        return HTTPServerLimits(65536, 256, 16777216, 256, 30000);
+        return HTTPServerLimits(65536, 256, 16777216, 256, 30000, 268435456);
     }
 
     max_header_bytes(): UInt64 { return this.header_byte_limit; }
@@ -4304,6 +4887,10 @@ share class HTTPServerLimits {
     max_body_bytes(): UInt64 { return this.body_byte_limit; }
     max_multipart_parts(): UInt64 { return this.part_limit; }
     handler_timeout_ms(): UInt64 { return this.handler_time; }
+
+    // What the bodies of every request in progress may hold together. Past it, a
+    // request with a body of more than 64 KiB waits for its turn.
+    max_body_memory_bytes(): UInt64 { return this.body_memory; }
 
     // For a router that answers by itself when a body is too large.
     _forwarding_refusals(): HTTPServerLimits {
@@ -4313,6 +4900,7 @@ share class HTTPServerLimits {
             this.body_byte_limit,
             this.part_limit,
             this.handler_time,
+            this.body_memory,
             true,
         );
     }
@@ -4327,6 +4915,7 @@ share class HTTPServerLimits {
             this.part_limit,
             this.handler_time,
             this.forwards_refusals ? 1 as UInt64 : 0 as UInt64,
+            this.body_memory,
         );
     }
 
@@ -4337,6 +4926,7 @@ share class HTTPServerLimits {
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
         forward_refusals: UInt64,
+        body_memory: UInt64,
     ): Boolean {
         return false;
     }
@@ -4468,7 +5058,7 @@ share class HTTPServer {
             0,
             30000,
             16,
-            128,
+            1024,
             16,
             67108864,
             (request: HTTPRequest): HTTPResponse =>
@@ -4509,6 +5099,7 @@ share class HTTPServer {
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -4539,6 +5130,7 @@ share class HTTPServer {
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_tls_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -4799,7 +5391,7 @@ share class HTTPServer {
             listener,
             0,
             max_requests,
-            128,
+            1024,
             0,
             10000,
             30000,
@@ -4820,7 +5412,7 @@ share class HTTPServer {
             listener,
             0,
             max_requests,
-            128,
+            1024,
             0,
             10000,
             30000,
@@ -4857,6 +5449,7 @@ share class HTTPServer {
         options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         return HTTPServer.serve_listener_native(
             listener,
             0,
@@ -4878,6 +5471,7 @@ share class HTTPServer {
         options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         return HTTPServer.serve_tls_listener_native(
             listener,
             0,
@@ -4915,6 +5509,8 @@ share enum HTTPRouteError {
     AmbiguousRoute,
     RouteLimit,
     MiddlewareLimit,
+    // The largest body of `route_upload` is 0.
+    InvalidUploadLimit,
 }
 
 share class HTTPRouteParameters {
@@ -4994,6 +5590,23 @@ share class HTTPRouteInfo {
             this.values.clone(),
         );
     }
+    _with(names: List<String>, values: List<List<String>>): HTTPRouteInfo {
+        return HTTPRouteInfo(
+            this.method_value,
+            this.path_value,
+            [...this.names, ...names],
+            [...this.values, ...values],
+        );
+    }
+    _replacing(name: String, values: List<String>): HTTPRouteInfo {
+        mut all: List<List<String>> = List();
+        mut index: UInt64 = 0;
+        while index < this.names.length {
+            all.add(this.names[index] == name ? values : this.values[index]);
+            index += 1;
+        }
+        return HTTPRouteInfo(this.method_value, this.path_value, this.names, all);
+    }
     static _giving(info: HTTPRouteInfo): Fn() => HTTPRouteInfo {
         return (): HTTPRouteInfo => info._copy();
     }
@@ -5022,6 +5635,15 @@ share class HTTPRouteHandler {
     // Whether the callback runs the steps around its handler by itself, which
     // the code of a module does once the parameters are valid.
     private inmut runs_steps_value: Boolean;
+    // Whether the route says how it receives its body, and then what tells the
+    // server about every route. It is a value of the route, and not a call of
+    // the router, so that a program without such routes does not carry what
+    // receives them.
+    private inmut has_own_body: Boolean;
+    private inmut announce_bodies: Fn(List<HTTPRouteHandler>, UInt64) => Void;
+    // For a route with folders, who declared it: the folders are asked for in
+    // that name, also when another package starts the server.
+    private inmut folder_owner: String;
 
     private construct(
         method: String,
@@ -5031,6 +5653,9 @@ share class HTTPRouteHandler {
         lifecycle_close: Fn() => Void,
         info: HTTPRouteInfo,
         runs_steps: Boolean,
+        has_own_body: Boolean,
+        announce_bodies: Fn(List<HTTPRouteHandler>, UInt64) => Void,
+        folder_owner: String,
     ) {
         this.method_value = method;
         this.pattern_value = pattern;
@@ -5040,6 +5665,119 @@ share class HTTPRouteHandler {
         this.info_value = info;
         this.info_source = HTTPRouteInfo._giving(info);
         this.runs_steps_value = runs_steps;
+        this.has_own_body = has_own_body;
+        this.announce_bodies = announce_bodies;
+        this.folder_owner = folder_owner;
+    }
+
+    // The names under which a route says, in `HTTPRouteInfo.metadata`, its
+    // largest body, in bytes, the files that it keeps on disk and the one that
+    // it reads while it arrives.
+    static _body_limit(): String { return "http.body_limit"; }
+    static _on_disk(): String { return "http.files_on_disk"; }
+    static _live(): String { return "http.live_files"; }
+    // The name of each file on disk that is not temporary, followed by its folder.
+    static _folders(): String { return "http.file_folders"; }
+
+    _keeps_files(): Boolean {
+        return this.has_own_body && this.info_value.metadata(HTTPRouteHandler._folders()) != null;
+    }
+
+    _has_own_body(): Boolean { return this.has_own_body; }
+    _announce_bodies(routes: List<HTTPRouteHandler>, usual: UInt64): Void {
+        inmut announce = this.announce_bodies;
+        announce(routes, usual);
+    }
+
+    // For the generated code of a route, and `route_upload`.
+    _receiving(names: List<String>, values: List<List<String>>): HTTPRouteHandler {
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            this.info_value._with(names, values),
+            this.runs_steps_value,
+            true,
+            (routes: List<HTTPRouteHandler>, usual: UInt64): Void =>
+                HTTPRouteHandler._announce(routes, usual),
+            this.info_value.metadata(HTTPRouteHandler._folders()) == null ? "" : HTTPUpload._owner(),
+        );
+    }
+
+    // The same route, with its files on disk where `place` says for each of the
+    // folders that it declares: `route.placing_files((folder) => root + folder)`.
+    // Temporary files stay where they are.
+    placing_files(place: Fn(String) => String): HTTPRouteHandler {
+        inmut declared = this.info_value.metadata(HTTPRouteHandler._folders());
+        if declared == null { return this; }
+        mut folders: List<String> = List();
+        mut index: UInt64 = 0;
+        while index < declared.length {
+            inmut value = declared[index];
+            folders.add(index % 2 == 0 ? value : place(value));
+            index += 1;
+        }
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            this.info_value._replacing(HTTPRouteHandler._folders(), folders),
+            this.runs_steps_value,
+            this.has_own_body,
+            this.announce_bodies,
+            this.folder_owner,
+        );
+    }
+
+    // The same route, with a body of `most` bytes at the most when it keeps files
+    // on disk or reads one while it arrives, unless it declares its own limit.
+    limiting_files(most: UInt64): HTTPRouteHandler {
+        inmut info = this.info_value;
+        inmut limit = HTTPRouteHandler._body_limit();
+        inmut by_parts = info.metadata(HTTPRouteHandler._on_disk()) != null
+            || info.metadata(HTTPRouteHandler._live()) != null;
+        if !by_parts || most == 0 || info.metadata(limit) != null { return this; }
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            info._with([limit], [[most.to_string()]]),
+            this.runs_steps_value,
+            this.has_own_body,
+            this.announce_bodies,
+            this.folder_owner,
+        );
+    }
+
+    // The server needs every route: the most specific one answers. `usual` is
+    // the largest body of the server.
+    static _announce(routes: List<HTTPRouteHandler>, usual: UInt64): Void {
+        mut lines = "";
+        for route in routes {
+            inmut info = route.info();
+            inmut by_parts = info.metadata(HTTPRouteHandler._on_disk()) != null
+                || info.metadata(HTTPRouteHandler._live()) != null;
+            inmut limit = info.metadata(HTTPRouteHandler._body_limit());
+            inmut folders = info.metadata(HTTPRouteHandler._folders());
+            if folders != null {
+                mut index: UInt64 = 1;
+                while index < folders.length {
+                    HTTPUpload._prepare(route.folder_owner, folders[index]);
+                    index += 2;
+                }
+            }
+            mut most = by_parts ? usual.to_string() : "0";
+            if limit != null && limit.length == 1 { most = limit[0]; }
+            lines += route.method_name() + " " + most + (by_parts ? " parts " : " whole ")
+                + route.pattern() + "\n";
+        }
+        HTTPUpload._announce(lines);
     }
 
     info(): HTTPRouteInfo { return this.info_value; }
@@ -5060,6 +5798,9 @@ share class HTTPRouteHandler {
             this.lifecycle_close,
             HTTPRouteInfo._of(this.method_value, this.pattern_value, names, values),
             runs_steps,
+            this.has_own_body,
+            this.announce_bodies,
+            this.folder_owner,
         );
     }
 
@@ -5090,6 +5831,9 @@ share class HTTPRouteHandler {
             this.lifecycle_close,
             this.info_value,
             this.runs_steps_value,
+            this.has_own_body,
+            this.announce_bodies,
+            this.folder_owner,
         );
     }
 
@@ -5123,6 +5867,9 @@ share class HTTPRouteHandler {
             lifecycle_close,
             HTTPRouteInfo._of(method, pattern, [], []),
             false,
+            false,
+            (routes: List<HTTPRouteHandler>, usual: UInt64): Void => {},
+            "",
         );
     }
 }
@@ -5587,6 +6334,49 @@ share class HTTPRouter {
         return HTTPRouter.route_ok();
     }
 
+    // A route that receives a `multipart/form-data` body while it arrives, and
+    // not whole before the handler, so that the body can be larger than the
+    // memory of the server: up to `max_body_bytes`, whatever the limits of the
+    // server say. Middleware and steps run before any of it is received. When
+    // the handler gives an error, the answer is the one of `on_rejection`.
+    route_upload(
+        method: HTTPMethod,
+        pattern: String,
+        max_body_bytes: UInt64,
+        handler: Fn(HTTPRequest, HTTPRouteParameters, HTTPUpload) => Result<HTTPResponse, HTTPError>,
+    ): Result<Void, HTTPRouteError> {
+        if max_body_bytes == 0 { return Error(HTTPRouteError.InvalidUploadLimit); }
+        inmut added: Result<Void, HTTPRouteError> = this.route(
+            method,
+            pattern,
+            (request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {
+            inmut answer: Result<HTTPResponse, HTTPError> = match HTTPUpload._of(request, max_body_bytes) {
+                Error(error) => Error<HTTPResponse, HTTPError>(error);
+                Ok(upload) => handler(request, parameters, upload);
+            };
+            return match answer {
+                Ok(response) => response;
+                Error(error) => {
+                    inmut status = HTTPUpload._status(error);
+                    request._reject(status, "body", "", HTTPUpload._message(status))
+                }
+            };
+        },
+        );
+        match added {
+            Error(_) => {}
+            Ok(_) => {
+                // The one that was just added.
+                inmut last = this.routes.length - 1;
+                this.routes[last] = this.routes[last]._receiving(
+                    [HTTPRouteHandler._body_limit(), HTTPRouteHandler._live()],
+                    [[max_body_bytes.to_string()], []],
+                );
+            }
+        }
+        return added;
+    }
+
     // Adds a compiler-generated static route table through the same checked
     // registry used by hand-written routes. The complete batch is validated
     // before mutation, so a collision cannot leave a partially installed
@@ -5745,13 +6535,28 @@ share class HTTPRouter {
             return HTTPRouter.not_found();
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
+        inmut answer = this.answer_of(selected, selected_values, request);
+        // The files of a request that fails go away, also from a chosen folder.
+        if selected._keeps_files() && answer.status_code() < 400 { HTTPStoredFile._keep(0); }
+        return answer;
+    }
+
+    private answer_of(
+        selected: HTTPRouteHandler,
+        selected_values: List<String>,
+        request: HTTPRequest,
+    ): HTTPResponse {
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
         request._enter_route(selected._info_source());
         inmut refusal = request._refusal();
         if refusal != null {
             // The route has nothing to read, so its handler is not called.
             inmut message: String = refusal;
-            inmut status = message == "Unsupported content encoding" ? 415 : 413;
+            inmut status = match message {
+                "Unsupported content encoding" => 415;
+                "Too many uploads at the same time" => 503;
+                _ => 413;
+            };
             return HTTPRequest._run_steps(
                 this.steps_before,
                 0,
@@ -6049,6 +6854,12 @@ share class HTTPRouter {
     }
 
     private serving_limits(limits: HTTPServerLimits): HTTPServerLimits {
+        for route in this.routes {
+            if route._has_own_body() {
+                route._announce_bodies(this.routes, limits.max_body_bytes());
+                break;
+            }
+        }
         return this.has_rejection_writer ? limits._forwarding_refusals() : limits;
     }
 

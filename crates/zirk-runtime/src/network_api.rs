@@ -191,36 +191,42 @@ impl Drop for HandleInUse<'_> {
     }
 }
 
+/// An empty registry. What its tasks leave open is closed from now on.
+fn registry<T>() -> Registry<T> {
+    crate::network_hooks::on_task_end_close_sockets(close_task_streams);
+    Registry::default()
+}
+
 fn streams() -> &'static Registry<OwnedTcpStream> {
-    STREAMS.get_or_init(Registry::default)
+    STREAMS.get_or_init(registry)
 }
 
 fn tls_streams() -> &'static Registry<OwnedTlsStream> {
-    TLS_STREAMS.get_or_init(Registry::default)
+    TLS_STREAMS.get_or_init(registry)
 }
 
 fn listeners() -> &'static Registry<OwnedTcpListener> {
-    LISTENERS.get_or_init(Registry::default)
+    LISTENERS.get_or_init(registry)
 }
 
 fn udp_sockets() -> &'static Registry<OwnedUdpSocket> {
-    UDP_SOCKETS.get_or_init(Registry::default)
+    UDP_SOCKETS.get_or_init(registry)
 }
 
 fn local_streams() -> &'static Registry<OwnedLocalStream> {
-    LOCAL_STREAMS.get_or_init(Registry::default)
+    LOCAL_STREAMS.get_or_init(registry)
 }
 
 fn local_listeners() -> &'static Registry<OwnedLocalListener> {
-    LOCAL_LISTENERS.get_or_init(Registry::default)
+    LOCAL_LISTENERS.get_or_init(registry)
 }
 
 fn tls_listeners() -> &'static Registry<OwnedTlsListener> {
-    TLS_LISTENERS.get_or_init(Registry::default)
+    TLS_LISTENERS.get_or_init(registry)
 }
 
 fn tls_server_streams() -> &'static Registry<OwnedTlsStream> {
-    TLS_SERVER_STREAMS.get_or_init(Registry::default)
+    TLS_SERVER_STREAMS.get_or_init(registry)
 }
 
 /// Publishes an owned network resource only while its registry is below the

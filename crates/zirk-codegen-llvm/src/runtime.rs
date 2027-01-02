@@ -2916,7 +2916,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
     );
     let http_server_apply_limits = module.add_function(
         symbols::HTTP_SERVER_APPLY_LIMITS,
-        i32.fn_type(&[i64.into(); 6], false),
+        i32.fn_type(&[i64.into(); 7], false),
         external,
     );
     let http_server_serve_once = module.add_function(
