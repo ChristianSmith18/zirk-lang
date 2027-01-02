@@ -275,7 +275,7 @@ Resolution is task-aware and cancellation-safe. Positive and negative answers
 may be cached according to their TTL, but both caches are bounded. A cached
 answer does not bypass permissions: every resolved address is checked again
 immediately before every connect attempt. Hostname answers must be globally
-routable. Special-purpose prefixes follow IANA's global-reachability
+routable, except as the end of this section shows. Special-purpose prefixes follow IANA's global-reachability
 assignments, including globally reachable exceptions inside otherwise
 restricted protocol-assignment blocks. IPv4/IPv6 documentation ranges,
 benchmarking, private, shared, and local addresses are rejected. Translation
@@ -295,6 +295,27 @@ scope ID are rejected because remote-origin consent does not identify a local
 network interface. IPv4-mapped IPv6 answers follow the policy for their
 embedded IPv4 address, so mapped private and documentation addresses remain
 blocked.
+
+A name of a private network, such as the one of a database in a cloud or of
+another container, is named with `private` before its origin:
+
+```text
+requires {
+    network.connect: "private tcp://db:5432";
+}
+```
+
+```text
+    network.connect: tcp://db:5432, also in a private network or in this computer
+```
+
+With that approval the name may lead to a private address (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) or to this
+computer, and also to a public one. It is only for that protocol, name and port.
+Every other address that is not public stays refused, and so do the credentials
+of a cloud. Without `private`, a name that leads there is refused, and a warning
+says what to write. An origin with an address, such as `tcp://10.0.0.5:5432`,
+does not need it: the question already shows where it leads.
 
 `DNS.resolve(origin: String): Result<List<String>, DNSError>` requires an
 origin that exactly matches an approved network connect scope before the host

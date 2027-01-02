@@ -29,7 +29,8 @@ pieces="$out/$target"
 rm -rf "$pieces"
 mkdir -p "$pieces"
 pieces="$(cd "$pieces" && pwd -P)"
-# The downloads of Cargo and what it built stay between runs.
+# The downloads of Cargo stay between runs. What it builds does not: in a folder
+# shared with the container, a compiler may not see yet what another one wrote.
 cache="$root/target/linux-pieces"
 mkdir -p "$cache"
 
@@ -38,7 +39,7 @@ docker run --rm -i \
     -e ARCH="$arch" -e RUST="$rust" -w /source \
     "rust:$rust-alpine" sh -eu <<'INSIDE'
 export RUSTUP_TOOLCHAIN="$RUST"
-export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR="/cache/$ARCH" CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/tmp/target CARGO_PROFILE_RELEASE_DEBUG=0
 triple="$ARCH-unknown-linux-musl"
 apk add -q --no-cache musl-dev gcc clang llvm perl make
 # The C library of the other processor, for the parts of the runtime in C. The
@@ -62,8 +63,9 @@ done
 llvm-nm /pieces/*.a /pieces/*.o 2>/dev/null >/tmp/symbols
 awk 'NF == 2 && $1 == "U" { print $2 }' /tmp/symbols | sort -u >/tmp/needed
 awk 'NF == 3 { print $3 }' /tmp/symbols | sort -u >/tmp/there
-# The linker writes these.
-missing="$(comm -23 /tmp/needed /tmp/there | grep -v -E '^(_GLOBAL_OFFSET_TABLE_|_DYNAMIC|__(init|fini|preinit)_array_(start|end)|__eh_frame_start|main)$' || true)"
+# The linker writes these, except the last one: a product of complex
+# numbers that only `cpowl` of the C library uses, and Zirk does not call it.
+missing="$(comm -23 /tmp/needed /tmp/there | grep -v -E '^(_GLOBAL_OFFSET_TABLE_|_DYNAMIC|__(init|fini|preinit)_array_(start|end)|__eh_frame_start|main|__mulxc3)$' || true)"
 if [ -n "$missing" ]; then
     printf 'no piece has: %s\n' $missing >&2
     exit 1
