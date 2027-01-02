@@ -369,7 +369,10 @@ mod relief {
                 // SAFETY: the system just gave this descriptor, and nothing else
                 // has it.
                 let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+                let interest = tokio::io::Interest::READABLE;
+                // SAFETY: an `OwnedFd` is always the same descriptor, which stays
+                // open until the registration drops it.
+                Ok(unsafe { AsyncFd::register_with_interest(fd, interest) }?)
             }
 
             pub(in super::super) async fn after(wait: Duration) -> io::Result<()> {
@@ -385,9 +388,9 @@ mod relief {
                 let fd = timer.get_ref().as_raw_fd();
                 // SAFETY: every field is a number, and zero is one of its values.
                 let mut when: libc::itimerspec = unsafe { std::mem::zeroed() };
-                when.it_value.tv_sec = wait.as_secs() as libc::time_t;
+                when.it_value.tv_sec = wait.as_secs() as _;
                 // Zero would stop the timer.
-                when.it_value.tv_nsec = wait.subsec_nanos().max(1) as libc::c_long;
+                when.it_value.tv_nsec = wait.subsec_nanos().max(1) as _;
                 // SAFETY: the descriptor is open, and `when` lives through the
                 // call, which may leave the previous value out.
                 if unsafe { libc::timerfd_settime(fd, 0, &when, std::ptr::null_mut()) } != 0 {
