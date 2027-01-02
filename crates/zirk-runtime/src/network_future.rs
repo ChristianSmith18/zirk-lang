@@ -1244,8 +1244,9 @@ pub(crate) mod answer_time {
         pub(super) little: bool,
         since: Option<Instant>,
         hold: u64,
-        /// The answers of before the change are still in the next look.
-        mixed: bool,
+        /// What the looks added up, and how many they are.
+        sum: u64,
+        looks: u64,
     }
 
     impl Fewer {
@@ -1253,23 +1254,32 @@ pub(crate) mod answer_time {
             little: true,
             since: None,
             hold: HOLD,
-            mixed: false,
+            sum: 0,
+            looks: 0,
         };
+        /// Looks that decide together. One alone is a few milliseconds, and
+        /// anything that stops a reactor then makes its answers look long.
+        pub(super) const TOGETHER: u64 = 16;
 
         /// Notes the nanoseconds of the last answers. Returns whether it
         /// changed.
         pub(super) fn look(&mut self, average: u64, now: Instant) -> bool {
-            if std::mem::take(&mut self.mixed) {
-                return false;
-            }
             let held = self.since.is_none_or(|since| {
                 u64::try_from((now - since).as_nanos()).unwrap_or(u64::MAX) >= self.hold
             });
-            if self.little && average < LITTLE {
-                if held {
-                    self.hold = HOLD;
+            if self.little {
+                self.sum += average;
+                self.looks += 1;
+                if self.looks < Self::TOGETHER {
+                    return false;
                 }
-                return false;
+                self.looks = 0;
+                if std::mem::take(&mut self.sum) / Self::TOGETHER < LITTLE {
+                    if held {
+                        self.hold = HOLD;
+                    }
+                    return false;
+                }
             }
             if !self.little {
                 if !held {
@@ -1279,7 +1289,6 @@ pub(crate) mod answer_time {
             }
             self.little = !self.little;
             self.since = Some(now);
-            self.mixed = true;
             true
         }
     }
@@ -1772,28 +1781,31 @@ mod tests {
         use answer_time::{Fewer, HOLD, LITTLE};
         let start = std::time::Instant::now();
         let at = |nanoseconds| start + std::time::Duration::from_nanos(nanoseconds);
+        let most = |fewer: &mut Fewer, average, now| {
+            (1..Fewer::TOGETHER).all(|_| !fewer.look(average, now))
+        };
         let mut fewer = Fewer::NEW;
-        assert!(!fewer.look(LITTLE - 1, at(0)));
+        // One long look among short ones says nothing.
+        assert!(most(&mut fewer, LITTLE / 2, at(0)) && !fewer.look(LITTLE * 4, at(0)));
+        assert!(most(&mut fewer, LITTLE, at(1)));
         assert!(fewer.look(LITTLE, at(1)) && !fewer.little);
         // With one more, neither a short nor a long time says anything.
-        assert!(!fewer.look(1, at(2)));
-        assert!(!fewer.look(1, at(3)));
-        assert!(!fewer.look(LITTLE * 2, at(4)));
-        // After a while it goes back to look, and what was mixed is left out.
+        assert!(most(&mut fewer, 1, at(2)) && most(&mut fewer, LITTLE * 2, at(3)));
+        // After a while it goes back to look.
         let back = 1 + HOLD;
         assert!(fewer.look(LITTLE * 2, at(back)) && fewer.little);
-        assert!(!fewer.look(LITTLE * 2, at(back + 1)));
+        assert!(most(&mut fewer, LITTLE, at(back + 1)));
         // Still long: the next time comes later.
         assert!(fewer.look(LITTLE, at(back + 2)) && !fewer.little);
-        assert!(!fewer.look(1, at(back + 3)));
         assert!(!fewer.look(1, at(back + 2 + HOLD)));
         let again = back + 2 + HOLD * 2;
         assert!(fewer.look(LITTLE * 2, at(again)) && fewer.little);
         // Short by now, so it stays, and starts over after enough of it.
-        assert!(!fewer.look(1, at(again + 1)));
-        assert!(!fewer.look(1, at(again + 2)));
-        assert!(!fewer.look(1, at(again + HOLD * 4)));
+        for now in [again + 1, again + HOLD * 4] {
+            assert!(most(&mut fewer, 1, at(now)) && !fewer.look(1, at(now)));
+        }
         let long = again + HOLD * 4 + 1;
+        assert!(most(&mut fewer, LITTLE, at(long)));
         assert!(fewer.look(LITTLE, at(long)) && !fewer.little);
         assert!(!fewer.look(1, at(long + 1)));
         assert!(fewer.look(1, at(long + HOLD)) && fewer.little);
