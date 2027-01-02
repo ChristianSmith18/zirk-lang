@@ -32,9 +32,11 @@ use std::path::Path;
 use zirk_diagnostics::{FileId, SourceMap, Span};
 use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
+use zirk_runtime_core::json_text::BLOCK;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 mod guard;
+mod json_record;
 mod leaf;
 mod levels;
 mod places;
@@ -2749,8 +2751,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.guards.enter(block);
             self.read_only_literals = read_only_literals(block, &function.slots);
             self.places = Default::default();
+            let records =
+                json_record::Records::of(block, &self.module.strings, &self.read_only_literals);
 
-            for instruction in &block.instructions {
+            for (position, instruction) in block.instructions.iter().enumerate() {
                 self.current_instruction = instruction_id;
                 instruction_id += 1;
                 self.places.pass(instruction);
@@ -2763,7 +2767,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ));
                 }
                 self.note_effects(&instruction.kind, &function.name);
-                self.emit_instruction(instruction);
+                match records.at(position) {
+                    None => self.emit_instruction(instruction),
+                    Some(Some(record)) => self.json_record(record),
+                    Some(None) => {}
+                }
             }
 
             let terminator = block
@@ -2827,6 +2835,84 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let words = bytes.div_ceil(8);
         let ty = self.context.i64_type().array_type(words as u32);
         Some(self.entry_alloca(ty, "frame.string"))
+    }
+
+    /// Makes the writes of `record` with one call.
+    fn json_record(&self, record: &json_record::Record) {
+        let i64 = self.context.i64_type();
+        let i32 = self.context.i32_type();
+        let byte = self.context.i8_type();
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let part_type = self.context.struct_type(
+            &[pointer.into(), i32.into(), byte.array_type(4).into()],
+            false,
+        );
+        let mut parts = Vec::new();
+        let mut values = Vec::new();
+        for part in &record.parts {
+            let mut text = part.text.clone().into_bytes();
+            text.resize(text.len().next_multiple_of(BLOCK), 0);
+            let text = self.context.const_string(&text, false);
+            let global = self.llvm.add_global(text.get_type(), None, "json.part");
+            global.set_initializer(&text);
+            global.set_constant(true);
+            global.set_linkage(Linkage::Private);
+            global.set_unnamed_addr(true);
+            let fixed = part.fixed;
+            let fixed = [fixed.separates, fixed.closes, fixed.opens, fixed.value]
+                .map(|number| byte.const_int(number.into(), false));
+            parts.push(part_type.const_named_struct(&[
+                global.as_pointer_value().into(),
+                i32.const_int(part.text.len() as u64, false).into(),
+                byte.const_array(&fixed).into(),
+            ]));
+            if part.fixed.value != 0 {
+                values.push(part.value);
+            }
+        }
+        let table = part_type.const_array(&parts);
+        let global = self.llvm.add_global(table.get_type(), None, "json.parts");
+        global.set_initializer(&table);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+
+        let words = self.entry_alloca(i64.array_type(values.len() as u32), "json.values");
+        for (index, value) in values.into_iter().enumerate() {
+            // A null has no value to give, and its word is not read.
+            let Some(value) = value.map(|value| self.operand(value)) else {
+                continue;
+            };
+            let value = match value {
+                BasicValueEnum::IntValue(flag) if flag.get_type().get_bit_width() < 64 => self
+                    .builder
+                    .build_int_z_extend(flag, i64, "json.flag")
+                    .expect("a Boolean is narrower than a word")
+                    .into(),
+                value => value,
+            };
+            let place = unsafe {
+                self.builder
+                    .build_in_bounds_gep(
+                        i64,
+                        words,
+                        &[i64.const_int(index as u64, false)],
+                        "json.value",
+                    )
+                    .expect("the frame has a word for each value")
+            };
+            self.builder
+                .build_store(place, value)
+                .expect("the value of a record waits in the frame");
+        }
+        let arguments = [
+            self.operand(record.writer).into(),
+            global.as_pointer_value().into(),
+            i64.const_int(parts.len() as u64, false).into(),
+            words.into(),
+        ];
+        self.builder
+            .build_call(self.runtime.json_tape[28], &arguments, "json_record")
+            .expect("the JSON record writer is declared");
     }
 
     /// Calls the runtime function of a JSON tape operation. Node numbers and

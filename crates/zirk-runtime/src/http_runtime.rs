@@ -8668,7 +8668,8 @@ mod tests {
                 let (stream, _) = listener.accept().unwrap();
                 let stream: HttpServerIo = stream.into();
                 assert!(stream.negotiated_http2());
-                usize::from(
+                // A peer that goes with something unread resets the connection.
+                usize::from(matches!(
                     serve_http2_many_offloaded(
                         stream,
                         true,
@@ -8685,9 +8686,9 @@ mod tests {
                             }
                             simple_response(200, b"late response")
                         },
-                    )
-                    .is_ok(),
-                )
+                    ),
+                    Ok(()) | Err(HttpRuntimeError::Protocol)
+                ))
             });
 
             let client_origin = origin.clone();
