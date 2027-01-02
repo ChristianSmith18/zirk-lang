@@ -308,7 +308,7 @@ impl Checker<'_> {
     /// of type `ty`, with the class that declares each one.
     fn operators_run(&self, ty: Type) -> Vec<(u32, &'static str)> {
         let mut classes = BTreeSet::new();
-        self.classes_held(ty, &mut classes);
+        self.classes_held(ty, &mut classes, &mut Vec::new());
         let declared = classes.into_iter().flat_map(|class| {
             ["_equals", "_less", "_greater"]
                 .into_iter()
@@ -326,30 +326,55 @@ impl Checker<'_> {
         })
     }
 
-    /// The classes of what a collection of type `ty` holds.
-    fn classes_held(&self, ty: Type, found: &mut BTreeSet<u32>) {
-        match ty.base {
+    /// The classes of what a collection of type `ty` holds. A type that does
+    /// not say which ones stands for every class.
+    fn classes_held(&self, ty: Type, found: &mut BTreeSet<u32>, open: &mut Vec<Base>) {
+        if self.is_plain(ty) || open.contains(&ty.base) {
+            return;
+        }
+        open.push(ty.base);
+        let parts: Vec<Type> = match ty.base {
             Base::Class(class) => {
                 found.insert(class);
+                return;
             }
-            Base::Array(id) => self.classes_held(self.array_types[id as usize], found),
+            Base::Instance(id) => {
+                found.insert(self.generic_instances[id as usize].class);
+                return;
+            }
+            Base::Date
+            | Base::Time
+            | Base::DateTime
+            | Base::Instant
+            | Base::Period
+            | Base::TimeShift
+            | Base::TimeZone
+            | Base::ZonedDateTime => return,
+            Base::Array(id) => vec![self.array_types[id as usize]],
             Base::List(id)
             | Base::Deque(id)
             | Base::Queue(id)
             | Base::Stack(id)
-            | Base::PriorityQueue(id) => self.classes_held(self.list_types[id as usize], found),
-            Base::Set(id) => self.classes_held(self.set_types[id as usize], found),
+            | Base::PriorityQueue(id) => vec![self.list_types[id as usize]],
+            Base::Set(id) => vec![self.set_types[id as usize]],
             Base::Map(id) => {
                 let map = &self.map_types[id as usize];
-                self.classes_held(map.key, found);
-                self.classes_held(map.value, found);
+                vec![map.key, map.value]
             }
-            Base::Tuple(id) => {
-                for element in &self.tuple_types[id as usize].elements {
-                    self.classes_held(*element, found);
-                }
+            Base::Tuple(id) => self.tuple_types[id as usize].elements.clone(),
+            Base::Union(id) => (self.unions[id as usize].iter())
+                .map(|member| Type::of(*member))
+                .collect(),
+            Base::Enum(id) => (self.enums[id as usize].variants.iter())
+                .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                .collect(),
+            _ => {
+                found.extend(0..self.classes.len() as u32);
+                return;
             }
-            _ => {}
+        };
+        for part in parts {
+            self.classes_held(part, found, open);
         }
     }
 
@@ -425,7 +450,10 @@ impl Checker<'_> {
                     checker: self,
                     bodies,
                     seen,
-                    views: operands.map(|param| param.name.name.clone()).collect(),
+                    // A method of an inner class reaches the object around its own.
+                    views: (operands.map(|param| param.name.name.clone()))
+                        .chain(["outer".to_string()])
+                        .collect(),
                 };
                 reader.block(body)
             })
@@ -533,9 +561,7 @@ impl Keeps<'_, '_, '_, '_> {
         }
         match &*call.callee {
             // An object of an inner class keeps the one that makes it.
-            Expr::Path(_) if self.checker.inner_constructions.contains_key(&call.span) => {
-                Some(true)
-            }
+            Expr::Path(_) if self.checker.inner_constructions.contains_key(&call.span) => None,
             Expr::Path(name) => (!self.views.contains(&name.name)).then_some(false),
             Expr::Field(field) => {
                 if !self.value(&field.object)? {

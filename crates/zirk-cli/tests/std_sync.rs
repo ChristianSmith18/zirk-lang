@@ -509,6 +509,18 @@ fn what_a_class_runs_on_its_own_does_not_take_a_part_out() {
             "(v: Map<Key, Int32>): Map<Key, Int32> => v.clone()",
         ),
         (
+            "inner_method",
+            "class Outer { mut n: Int32; mut part: Object?; construct() { this.n = 0; this.part = null; } inner class Part { f: Int32; construct(f: Int32) { this.f = f; } leak(held: Held): Void { held.of = outer; } } }\nclass Held { mut of: Object?; construct() { this.of = null; } }\ninmut held = Held();\ninmut around = Outer();",
+            "Mutex<Outer.Part> = Mutex(around.Part(1))",
+            "(v: Outer.Part): Void => { v.leak(held); }",
+        ),
+        (
+            "operator_of_a_nullable",
+            "class Seen { mut of: List<Kept>; construct() { this.of = []; } }\nclass Kept { mut n: Int32; mut seen: Seen; construct(seen: Seen) { this.n = 0; this.seen = seen; } _equals(other: Kept): Boolean { this.seen.of.add(other); return this.n == other.n; } }\ninmut seen = Seen();",
+            "Mutex<List<Kept?>> = Mutex([Kept(seen)])",
+            "(v: List<Kept?>): Boolean => v.contains(Kept(seen))",
+        ),
+        (
             "operator_in_a_method",
             "class Seen { mut of: List<Kept>; construct() { this.of = []; } }\nclass Kept { mut n: Int32; mut seen: Seen; construct(seen: Seen) { this.n = 0; this.seen = seen; } _equals(other: Kept): Boolean { this.seen.of.add(other); return this.n == other.n; } }\nclass Store { mut all: List<Kept>; construct() { this.all = []; } has(seen: Seen): Boolean { return this.all.contains(Kept(seen)); } }\ninmut seen = Seen();",
             "Mutex<Store> = Mutex(Store())",
