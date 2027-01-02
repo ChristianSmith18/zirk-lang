@@ -30,6 +30,8 @@ pub mod http_form;
 #[cfg(feature = "native-http")]
 pub mod http_multipart;
 #[cfg(feature = "native-http")]
+pub mod http_multipart_reader;
+#[cfg(feature = "native-http")]
 pub mod http_pipeline;
 #[cfg(feature = "native-http")]
 pub mod http_proxy;

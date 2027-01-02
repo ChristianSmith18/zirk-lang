@@ -130,6 +130,62 @@ there, one at a time with every other function that does.
 - **WHEN** a middleware changes an object that requests share
 - **THEN** every request is answered from the thread of the program
 
+### Requirement: A route can receive a form while it arrives
+
+`HTTPRouter.route_upload` SHALL give its handler the parts of a `multipart/form-data` body one after the other, with a limit of its own, and ask the client for no more than the handler reads. Middleware and steps MUST run before any of the body is received. The client SHALL have 30 seconds to send something and a least average of 1 KiB per second, and the time of the handler MUST NOT count while it waits for the client.
+
+#### Scenario: A body larger than the memory
+
+- **WHEN** a client sends 2 GiB to such a route
+- **THEN** the handler reads all of it and the memory of the server stays bounded
+
+#### Scenario: A client that stops
+
+- **WHEN** the client sends nothing for 30 seconds
+- **THEN** the handler gets `HTTPError.Timeout` and the answer is 408
+
+### Requirement: A file of a form can go to a chosen folder
+
+A file on disk SHALL go to the temporary directory of the system, without a permission, unless the program chooses its folder. In a chosen folder it MUST need `filesystem.write` there, and its name MUST NOT come from the client. It SHALL stay there only when the program keeps it, and a declared route SHALL keep it when its answer has a status below 400.
+
+#### Scenario: The request ends well
+
+- **WHEN** a route with a folder answers 200
+- **THEN** the file is in that folder
+
+#### Scenario: The request fails
+
+- **WHEN** the same route answers 400, or the client leaves before the end
+- **THEN** nothing of the file is in that folder
+
+### Requirement: The client sends a body of any size
+
+A body that a producer gives SHALL NOT have a limit for its whole size, and the client MUST keep no more than the fragments on their way. `HTTPHeaders.declare_body_size` SHALL send its size as `Content-Length`. The time of the producer MUST NOT count, and the time to answer SHALL start when the body ends.
+
+#### Scenario: A file that goes on to another service
+
+- **WHEN** a handler gives to the client the file that it is receiving
+- **THEN** the other service receives it whole, and the memory of the program stays bounded
+
+#### Scenario: Another size
+
+- **WHEN** the producer gives more or less than the size that it declared
+- **THEN** the request ends with `HTTPError.Protocol`, and the service does not get a complete body
+
+### Requirement: A file of a form can be on disk while its request lasts
+
+`HTTPUploadPart.store` SHALL write a part to a file with a random name, in a directory that only the user of the program can use. The program SHALL read and move that file without a permission for its path, and MUST have `filesystem.write` for the place where it moves it. What was not moved MUST go away when the request ends, also if it fails or is cut, and what a process left when it ended abruptly SHALL be removed by the next one.
+
+#### Scenario: A file that is not kept
+
+- **WHEN** a handler stores a part and answers
+- **THEN** its path does not exist any more
+
+#### Scenario: A destination without permission
+
+- **WHEN** a handler moves the file to a path that the program may not write
+- **THEN** it gets `FileError.PermissionDenied`, and the file goes away with the request
+
 ## MODIFIED Requirements
 
 ### Requirement: Multipart form parsing is bounded and binary safe

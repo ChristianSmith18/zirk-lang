@@ -26,6 +26,16 @@ share trait Guard implements HTTPRouteStep {
     }
 }
 
+// The most bytes that the body of this route has.
+share fn dec Largest(bytes: String) {
+    method(target) {
+        match target.transform {
+            Augment(builder) => { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(target.name, "http.body_limit", [bytes])); }
+            _ => {}
+        }
+    }
+}
+
 share contract Controlled {}
 share fn no_strings(): Array<String> { return []; }
 share fn dec Get(path: String) { method(target) {

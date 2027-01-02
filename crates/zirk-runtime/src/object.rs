@@ -326,8 +326,9 @@ fn key_text<'a>(key: *mut c_void) -> Option<Cow<'a, str>> {
     Some(zirk_runtime_core::text::nfc(text))
 }
 
-/// As [`key_text`], for UTF-8 bytes.
-fn key_text_bytes<'a>(key: *const u8, key_len: usize) -> Option<Cow<'a, str>> {
+/// As [`key_text`], for a key that the compiler wrote, already normalized.
+/// Programs that only print carry no Unicode tables because of this.
+fn key_text_bytes<'a>(key: *const u8, key_len: usize) -> Option<&'a str> {
     if key_len != 0 && key.is_null() {
         return None;
     }
@@ -336,8 +337,7 @@ fn key_text_bytes<'a>(key: *const u8, key_len: usize) -> Option<Cow<'a, str>> {
     } else {
         unsafe { std::slice::from_raw_parts(key, key_len) }
     };
-    let text = std::str::from_utf8(bytes).ok()?;
-    Some(zirk_runtime_core::text::nfc(text))
+    std::str::from_utf8(bytes).ok()
 }
 
 fn descriptor_implements_contract(descriptor: *mut c_void, contract: u32) -> bool {
@@ -2056,7 +2056,8 @@ pub unsafe extern "C" fn zirk_rt_object_get(
     .unwrap_or(0)
 }
 
-/// Reads an object property using a UTF-8 key known to generated code.
+/// Reads an object property using a UTF-8 key known to generated code, in
+/// Unicode canonical form (NFC).
 /// Returns 1 when present, 0 when absent, and -1 for invalid pointers.
 ///
 /// # Safety
@@ -2074,7 +2075,7 @@ pub unsafe extern "C" fn zirk_rt_object_get_bytes(
     let Some(key) = key_text_bytes(key, key_len) else {
         return -1;
     };
-    if let Some(field) = descriptor_field(object, &key) {
+    if let Some(field) = descriptor_field(object, key) {
         if field.tag == DYNAMIC_FIELD_TAG {
             let held = unsafe { (object as *const u8).add(field.offset) };
             let held = unsafe { held.cast::<*mut c_void>().read_unaligned() };
@@ -2182,7 +2183,7 @@ pub unsafe extern "C" fn zirk_rt_object_conform(
                 return -1;
             };
             let dynamic = body.properties.iter().find(|entry| *entry.key == *key);
-            let declared = descriptor_field(object, &key);
+            let declared = descriptor_field(object, key);
             if dynamic.is_none() && declared.is_none() {
                 if !failed_index.is_null() {
                     unsafe { failed_index.write(index) };

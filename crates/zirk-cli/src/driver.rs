@@ -469,6 +469,12 @@ fn finish(
         ir.called_from_outside = Some(outside);
     }
 
+    if Names::kept_by(product, optimization) == Names::LeftOut {
+        let packages = (portable_packages.iter_mut()).map(|package| &mut package.module);
+        let mut modules: Vec<_> = std::iter::once(&mut ir).chain(packages).collect();
+        zirk_ir::leave_out_uncalled_methods(&mut modules);
+    }
+
     // A malformed IR is a compiler bug, not a user error. It is reported as
     // such so nobody wastes time looking for the mistake in their own code.
     if let Err(errors) = zirk_ir::verify(&ir) {
@@ -637,7 +643,11 @@ fn finish(
     }
     let linked = match &pieces {
         Some(pieces) => pieces.link(&link_objects, &executable),
-        None => link(&link_objects, &executable, debug_info),
+        None => link(
+            &link_objects,
+            &executable,
+            Names::kept_by(product, optimization),
+        ),
     };
     if let Err(diagnostic) = linked {
         sink.emit(*diagnostic);
@@ -1265,25 +1275,20 @@ fn write_compiled_package_union_metadata(
 }
 
 /// Links the object with the Zirk runtime.
-fn link(
-    objects: &[PathBuf],
-    executable: &Path,
-    preserve_debug_info: bool,
-) -> Result<(), Box<Diagnostic>> {
+fn link(objects: &[PathBuf], executable: &Path, names: Names) -> Result<(), Box<Diagnostic>> {
     let runtime = locate_runtime()?;
     let driver = link_driver();
+    let no_backtraces = split_from_runtime(&runtime, "zirk_runtime_no_backtraces.o")
+        .filter(|_| names == Names::LeftOut);
 
     let run = |libraries: Vec<String>| {
         Command::new(&driver)
             .args(objects)
+            .args(&no_backtraces)
             .arg(&runtime)
             .args(libraries)
             .arg(dead_strip_flag())
-            .args(if preserve_debug_info {
-                &[][..]
-            } else {
-                strip_debug_info_args()
-            })
+            .args(names.linker_args())
             .arg("-o")
             .arg(executable)
             .output()
@@ -1297,7 +1302,9 @@ fn link(
     // Loading the frameworks takes a third of the time a small program needs to
     // start, and only secure connections use them. The linker ignores what dead
     // code asks for, so without them it fails just when they are needed.
-    // `-dead_strip_dylibs` does not do: it counts what dead code asks for.
+    // `-dead_strip_dylibs` does not do: it counts what dead code asks for. The
+    // assembly of the cryptography goes with them: the linker of macOS cannot
+    // drop any of it once it reads it.
     let mut output = None;
     let mut unknown = None;
     if cfg!(target_os = "macos") {
@@ -1313,7 +1320,10 @@ fn link(
     let without_frameworks = output.is_some();
     let output = match output {
         Some(output) => output,
-        None => run(system_libraries())?,
+        None => {
+            let crypto = runtime_crypto(&runtime).map(|path| path.display().to_string());
+            run(crypto.into_iter().chain(system_libraries()).collect())?
+        }
     };
     if let Some(needs) = unknown
         && output.status.success()
@@ -1446,6 +1456,7 @@ pub(crate) fn load_portable_package_links(
             .functions
             .retain(|function| function.name != "$zirk.entry");
         attribute_to_package(&mut module, package_name)?;
+        crate::precompiled::declare_runtime(&mut module);
         crate::precompiled::check_conversions(&mut module);
         zirk_ir::verify(&module).map_err(|errors| {
             format!(
@@ -1785,18 +1796,43 @@ fn dead_strip_flag() -> &'static str {
     }
 }
 
-/// Rust's Linux static runtime archive carries DWARF sections in development
-/// builds. GNU ld's `--gc-sections` does not discard those non-allocatable
-/// sections, so a tiny Zirk executable can otherwise inherit tens of MiB of
-/// runtime debug information. Ordinary Zirk builds do not yet emit source-level
-/// DWARF; keep the ordinary symbol table and unwind metadata while excluding
-/// only debug sections from the linked application. `--debug-info` bypasses
-/// this flag and creates a native debug-symbol bundle.
-fn strip_debug_info_args() -> &'static [&'static str] {
-    if cfg!(target_os = "linux") {
-        &["-Wl,--strip-debug"]
-    } else {
-        &[]
+/// The names of functions that an executable keeps. Running it needs none of
+/// them: they serve debuggers and profilers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Names {
+    /// Those, and the debug information of the objects (`--debug-info`).
+    WithDebugInfo,
+    /// Those alone. Rust's Linux static runtime archive carries DWARF sections
+    /// in development builds, which `--gc-sections` does not discard: a tiny
+    /// executable would inherit tens of MiB of them.
+    Kept,
+    /// None, in an optimized build.
+    LeftOut,
+}
+
+impl Names {
+    fn kept_by(product: Product, optimization: CodegenOptimizationLevel) -> Self {
+        if product == Product::Debuggable {
+            Self::WithDebugInfo
+        } else if optimization == CodegenOptimizationLevel::None {
+            Self::Kept
+        } else {
+            Self::LeftOut
+        }
+    }
+
+    fn linker_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Kept if cfg!(target_os = "linux") => &["-Wl,--strip-debug"],
+            Self::LeftOut if cfg!(target_os = "linux") => &["-Wl,--strip-all"],
+            // `-S` leaves out where the debug information of each object is, and
+            // the last one the list of names for other programs to load, which
+            // nobody does with an executable.
+            Self::LeftOut if cfg!(target_os = "macos") => {
+                &["-Wl,-S", "-Wl,-x", "-Wl,-no_exported_symbols"]
+            }
+            _ => &[],
+        }
     }
 }
 
@@ -1853,6 +1889,17 @@ pub(crate) fn system_libraries() -> Vec<String> {
     }
 
     Vec::new()
+}
+
+/// A file that `scripts/split-runtime.sh` took out of the runtime. Only an
+/// installed compiler has them: otherwise the runtime is whole.
+fn split_from_runtime(runtime: &Path, name: &str) -> Option<PathBuf> {
+    Some(runtime.with_file_name(name)).filter(|path| path.is_file())
+}
+
+/// The assembly of the cryptography, when it is apart from the runtime.
+pub(crate) fn runtime_crypto(runtime: &Path) -> Option<PathBuf> {
+    split_from_runtime(runtime, "libzirk_runtime_crypto.a")
 }
 
 /// Finds the runtime static library.

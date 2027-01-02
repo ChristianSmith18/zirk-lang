@@ -120,9 +120,17 @@
 - [x] 16.3 Accept 1,024 connections and handlers without configuration.
 - [x] 16.4 Run the full suite and `openspec validate --strict`.
 
-## 17. Whole requests on several threads
+## 17. Bodies larger than the memory
 
-- [ ] 17.1 Judge what runs around the routes, and show it in `zirk info --routes`; verify in `http_routes`.
-- [ ] 17.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
-- [ ] 17.3 Measure against the previous server and choose the number of threads.
-- [ ] 17.4 Run the full suite and `openspec validate --strict`.
+- [x] 17.1 Receive a form by parts in a route, with its own limit; verify 2 GB, a body without length, a slow client, a silent one, one that leaves, a refusal before reading, many at once, and HTTP/2.
+- [ ] 17.2 The same over HTTP/3.
+- [x] 17.3 Keep the files of a form on disk, temporary or in a folder that the program chooses; verify a failure, a client that leaves, and a folder without permission.
+- [x] 17.4 Send a large body by parts from the client.
+- [ ] 17.5 Run the full suite and `openspec validate --strict`.
+
+## 18. Whole requests on several threads
+
+- [ ] 18.1 Judge what runs around the routes, and show it in `zirk info --routes`; verify in `http_routes`.
+- [ ] 18.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
+- [ ] 18.3 Measure against the previous server and choose the number of threads.
+- [ ] 18.4 Run the full suite and `openspec validate --strict`.

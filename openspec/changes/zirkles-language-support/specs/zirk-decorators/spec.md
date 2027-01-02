@@ -274,6 +274,20 @@ The rejection of a JSON body or a form SHALL have an issue for each field that i
 - **WHEN** `place.zip` has to be an integer and the body has a text there
 - **THEN** the issue has the path `place.zip`, the rule `Type` and `must be an integer`
 
+### Requirement: A route says where the files of its form are
+
+The binding `form_file_on_disk` SHALL give files that are in temporary files while the request lasts, and `form_file_live` one file that the handler reads while it arrives. The metadata `http.body_limit` SHALL replace, for its route, the largest body of the server. A limit above 16 MiB MUST be refused when the program compiles if the whole body is in memory, and so MUST a second live file.
+
+#### Scenario: A large file on disk
+
+- **WHEN** a route has `http.body_limit` of 2 GiB and a file with `form_file_on_disk`, and the client sends 2 GiB
+- **THEN** the handler has the path and the size of the file, and the memory of the server does not grow with it
+
+#### Scenario: A guard refuses an upload
+
+- **WHEN** a `"before"` step answers by itself
+- **THEN** the body is not received
+
 ### Requirement: A parameter can be the files of a form
 
 The binding `form_file` SHALL give the files of a `multipart/form-data` body with one name: exactly one, one or null, or a list, as the type of the parameter says. `form_body` SHALL read the parts of the same body that are not files. Several parameters MUST share one reading of the body.
