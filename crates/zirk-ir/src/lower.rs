@@ -13546,6 +13546,35 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(held), ty, span)
     }
 
+    /// An operation that the runtime tells apart by its number.
+    fn lower_network_operation(
+        &mut self,
+        entry: NetworkEntry,
+        e: &ast::CallExpr,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let IrType::Enum(enum_id) = returns else {
+            unreachable!("network operations return a typed Result enum")
+        };
+        let op = self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+        let handle = self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+        let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+        let data = self.lower_expr(&e.args[3].value);
+        self.emit(
+            InstKind::NetworkOperation {
+                entry,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
+            },
+            returns,
+            span,
+        )
+    }
+
     fn compare_length(&mut self, found: SlotId, op: BinaryOp, length: u32, span: Span) -> Operand {
         let index_ty = IrType::Int(IntWidth::U64);
         let left = self.emit(InstKind::Load(found), index_ty, span);
@@ -15039,44 +15068,18 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
-                        binding @ ("std.net.operation"
-                        | "std.net.dns_operation"
-                        | "std.net.tls_operation"
-                        | "std.net.tls_configuration_operation"
-                        | "std.http.cookie_operation"
-                        | "std.http.client_operation"
-                        | "std.http.server_operation") => {
-                            let IrType::Enum(enum_id) = returns else {
-                                unreachable!("network operations return a typed Result enum")
-                            };
-                            let op =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
-                            let handle =
-                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
-                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
-                            let data = self.lower_expr(&e.args[3].value);
-                            self.emit(
-                                InstKind::NetworkOperation {
-                                    entry: match binding {
-                                        "std.net.dns_operation" => NetworkEntry::Dns,
-                                        "std.net.tls_configuration_operation" => {
-                                            NetworkEntry::TlsConfiguration
-                                        }
-                                        "std.net.tls_operation" => NetworkEntry::Tls,
-                                        "std.http.cookie_operation" => NetworkEntry::HttpCookies,
-                                        "std.http.client_operation" => NetworkEntry::HttpClient,
-                                        "std.http.server_operation" => NetworkEntry::HttpServer,
-                                        _ => NetworkEntry::Addresses,
-                                    },
-                                    op,
-                                    handle,
-                                    text,
-                                    data,
-                                    enum_id,
-                                },
-                                returns,
-                                span,
-                            )
+                        "std.net.operation" => {
+                            self.lower_network_operation(NetworkEntry::Addresses, e, returns, span)
+                        }
+                        "std.net.dns_operation" => {
+                            self.lower_network_operation(NetworkEntry::Dns, e, returns, span)
+                        }
+                        "std.net.tls_operation" => {
+                            self.lower_network_operation(NetworkEntry::Tls, e, returns, span)
+                        }
+                        "std.net.tls_configuration_operation" => {
+                            let entry = NetworkEntry::TlsConfiguration;
+                            self.lower_network_operation(entry, e, returns, span)
                         }
                         "std.net.address.parse" => {
                             let IrType::Enum(enum_id) = returns else {
@@ -17143,6 +17146,16 @@ impl<'a> FunctionLowering<'a> {
                         "std.http.response_stream_close" => {
                             let handle = self.lower_expr(&e.args[0].value);
                             self.emit(InstKind::HttpResponseStreamClose { handle }, returns, span)
+                        }
+                        "std.http.cookie_operation" => {
+                            let entry = NetworkEntry::HttpCookies;
+                            self.lower_network_operation(entry, e, returns, span)
+                        }
+                        "std.http.client_operation" => {
+                            self.lower_network_operation(NetworkEntry::HttpClient, e, returns, span)
+                        }
+                        "std.http.server_operation" => {
+                            self.lower_network_operation(NetworkEntry::HttpServer, e, returns, span)
                         }
                         "std.http.url_normalize" => {
                             let IrType::Enum(enum_id) = returns else {
