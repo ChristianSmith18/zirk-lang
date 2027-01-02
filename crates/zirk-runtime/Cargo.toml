@@ -40,6 +40,8 @@ ring.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 idna.workspace = true
+# The same tables that `idna` brings.
+icu_properties.workspace = true
 if-addrs = "=0.15.0"
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 h3 = { version = "=0.0.8", optional = true }

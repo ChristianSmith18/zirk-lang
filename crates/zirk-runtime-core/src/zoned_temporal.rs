@@ -436,6 +436,29 @@ impl ZonedDateTime {
         Self::from_instant(instant, zone)
     }
 
+    /// The local date and time, its offset and the zone in brackets, as
+    /// [`Self::parse_rfc3339`] reads it. An offset with seconds, which only old
+    /// local times have, is written with them.
+    pub fn to_iso_string(self) -> Result<String, TemporalError> {
+        let local = self.local_datetime()?;
+        let offset = self.zone.offset_seconds_at(self.instant)?;
+        let sign = if offset < 0 { '-' } else { '+' };
+        let (hours, minutes, seconds) = (
+            offset.abs() / 3_600,
+            offset.abs() % 3_600 / 60,
+            offset.abs() % 60,
+        );
+        let seconds = match seconds {
+            0 => String::new(),
+            seconds => format!(":{seconds:02}"),
+        };
+        Ok(format!(
+            "{}{sign}{hours:02}:{minutes:02}{seconds}[{}]",
+            local.format("%Y-%m-%dT%H:%M:%S%.f"),
+            self.zone.canonical_identifier()
+        ))
+    }
+
     /// Compact opaque representation used by the native and interpreted
     /// language runtimes. The zone identifier is canonical, and the numeric
     /// instant is exact epoch nanoseconds.
@@ -1022,6 +1045,19 @@ fn parse_gap_token(token: &str) -> Result<GapPolicy, TemporalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoned_text_reads_back() {
+        for text in [
+            "2024-03-10T03:30:00-04:00[America/New_York]",
+            "2024-11-03T01:30:00-05:00[America/New_York]",
+            "2024-01-01T00:00:00.250+00:00[UTC]",
+            "2024-01-01T05:30:00+05:30[+05:30]",
+        ] {
+            let value = ZonedDateTime::parse_rfc3339(text).unwrap();
+            assert_eq!(value.to_iso_string().unwrap(), text);
+        }
+    }
 
     #[test]
     fn temporal_error_codes_are_stable_and_distinguish_dst_outcomes() {

@@ -14007,6 +14007,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let function = match instruction.kind {
                     ir::InstKind::NetworkOperation { entry, .. } => match entry {
                         ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Addresses => self.runtime.network_plain_operation,
+                        ir::NetworkEntry::Tls => self.runtime.network_tls_operation,
+                        ir::NetworkEntry::HttpCookies => self.runtime.http_cookie_operation,
+                        ir::NetworkEntry::HttpClient => self.runtime.http_client_operation,
+                        ir::NetworkEntry::HttpServer => self.runtime.http_server_operation,
                         ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
                         ir::NetworkEntry::TlsConfiguration => {
                             self.runtime.network_tls_configuration_operation

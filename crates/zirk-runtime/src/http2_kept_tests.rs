@@ -65,9 +65,11 @@ fn serve_with<T: Send + 'static>(
                 let listener = crate::network_future::block_on_current(async move {
                     let socket = tokio::net::TcpListener::from_std(socket).unwrap();
                     if tls {
-                        Listener::Tls(crate::network_transport::TlsListener::from_socket(
-                            socket,
-                            server_identity(),
+                        Listener::Tls(Box::new(
+                            crate::network_transport::TlsListener::from_socket(
+                                socket,
+                                server_identity(),
+                            ),
                         ))
                     } else {
                         Listener::Tcp(crate::network_transport::TcpListener::from_socket(socket))
