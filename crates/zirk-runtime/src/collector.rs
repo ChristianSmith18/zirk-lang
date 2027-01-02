@@ -798,6 +798,20 @@ fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
     minimum.max(planned.min(allowed))
 }
 
+/// Makes the next collection come sooner when less memory is left for the heap
+/// than when its threshold was set.
+pub(crate) fn make_room() {
+    let Some(memory) = crate::machine_memory::for_heap() else {
+        return;
+    };
+    with_heap(|heap| {
+        if !heap.fixed_threshold {
+            let minimum = minimum_for(heap.min_threshold, stw::participant_count());
+            heap.threshold = heap.threshold.min(minimum.max(memory / 4));
+        }
+    });
+}
+
 /// The floor of the threshold while `mutators` other threads allocate too. Each
 /// collection stops them all, so what they may allocate between two grows with
 /// how many they are, up to [`MOST_SHARES`] times the usual.
@@ -2035,7 +2049,7 @@ fn collect_with(walk_mutator_chains: bool) {
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
             heap.threshold =
-                next_threshold(minimum, heap.live_bytes, crate::machine_memory::bytes());
+                next_threshold(minimum, heap.live_bytes, crate::machine_memory::for_heap());
         }
         heap.space
             .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
@@ -3971,6 +3985,15 @@ mod tests {
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
         reset_state_for_tests();
+    }
+
+    #[test]
+    fn what_is_set_aside_leaves_less_for_garbage() {
+        let mib = 1 << 20;
+        let all = next_threshold(mib, 16 * mib, Some(256 * mib));
+        let busy = next_threshold(mib, 16 * mib, Some(24 * mib));
+        assert_eq!(all, 64 * mib);
+        assert_eq!(busy, 20 * mib, "what it keeps, and a quarter more");
     }
 
     #[test]
