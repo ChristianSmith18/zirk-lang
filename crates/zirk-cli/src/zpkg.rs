@@ -4377,10 +4377,20 @@ fn api_class(
         );
         let returns = method_info.map_or_else(
             || {
-                method
-                    .return_type
-                    .as_ref()
-                    .map(|it| type_ref_text(it, sources))
+                let written = method.return_type.as_ref();
+                written.map(|it| type_ref_text(it, sources)).or_else(|| {
+                    // It is not written, so the checker found it.
+                    let at = method.name.span;
+                    let owner = class.name.span;
+                    let mut owners = checked.classes.iter();
+                    let info = owners.find(|it| it.span == owner || it.span == class.span)?;
+                    let mut methods = info.methods.iter();
+                    let info = methods.find(|info| {
+                        info.name == method.name.name
+                            && (info.span == at || info.span == method.span)
+                    })?;
+                    Some(checked.describe_type(info.returns))
+                })
             },
             |info| Some(checked.describe_type(info.returns)),
         );
@@ -4623,10 +4633,20 @@ fn api_contract(
         );
         let returns = method_info.map_or_else(
             || {
-                method
-                    .return_type
-                    .as_ref()
-                    .map(|it| type_ref_text(it, sources))
+                let written = method.return_type.as_ref();
+                written.map(|it| type_ref_text(it, sources)).or_else(|| {
+                    // It is not written, so the checker found it.
+                    let at = method.name.span;
+                    let owner = contract.name.span;
+                    let mut owners = checked.contracts.iter();
+                    let info = owners.find(|it| it.span == owner || it.span == contract.span)?;
+                    let mut methods = info.methods.iter();
+                    let info = methods.find(|info| {
+                        info.name == method.name.name
+                            && (info.span == at || info.span == method.span)
+                    })?;
+                    Some(checked.describe_type(info.returns))
+                })
             },
             |info| Some(checked.describe_type(info.returns)),
         );

@@ -525,6 +525,7 @@ trait Labelled {
 }
 share trait Counted {
     count(): Int32;
+    thrice() { return this.count() * 3; }
     twice(): Int32 { return this.count() * 2; }
 }
 type Point = { x: Int32, y: Int32 };
@@ -548,6 +549,7 @@ share class Kinds implements Counted {
     count(): Int32 { inmut change = this.change; return change(this.point.x + this.point.y); }
     show(): String { return "{this.word} {this.part.shout()} {this.part.clone().text} {number(this.slot)} {this.pair[0]} {this.name}"; }
 }
+share class Plain { construct() { } words() { return "no type"; } both() { return (1, this.words()); } }
 class Four implements Counted { private zip: String = "z"; private four: Int32 = 4; count(): Int32 { return this.four; } }
 share fn four(): Counted { return Four(); }
 share fn name(): String { return "function"; }
@@ -562,7 +564,7 @@ share fn full(value: Int32): Slot<Int32> { return Slot.Full(value, 1); }
 "#;
 
 const KINDS_USER: &str = r#"import { stdout } from std.io;
-import { Counted, Kinds, Slot, name, number, text, full, four, pair } from acme.values;
+import { Counted, Kinds, Slot, name, number, text, full, four, pair, Plain } from acme.values;
 class Three implements Counted { count(): Int32 { return 3; } }
 inmut other: Slot<Boolean> = Slot.Full(true, 1);
 inmut first: Tuple<Boolean, Boolean> = (true, false);
@@ -571,12 +573,14 @@ stdout.println("{kinds.count()} {kinds.twice()} {kinds.show()}");
 stdout.println("{kinds.name} {name()} {text(kinds.label)}");
 stdout.println("{number(full(7))} {number(Slot.Full(8, 1))} {number(Slot.Empty)} {text(Slot.Full("t", 1))}");
 stdout.println("{Three().twice()} {four().count()} {four().twice()} {pair(3)[0]} {pair(3)[1]} {first[0]}");
+stdout.println("{Three().thrice()} {four().thrice()} {Plain().words()} {Plain().both()[1]}");
 "#;
 
 const KINDS_EXPECTED: &str = "6 12 b part! part 4 6 kinds
 kinds function one
 7 8 0 t
 6 4 8 two 3 true
+9 12 no type no type
 ";
 
 #[test]
