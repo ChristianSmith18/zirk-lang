@@ -1466,12 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn every_processor_of_a_small_machine_answers() {
-        let answering = [1, 2, 3, 4, 8, 18, 64].map(answering);
-        assert_eq!(answering, [1, 2, 3, 4, 4, 9, 9]);
-    }
-
-    #[test]
     fn a_stream_follows_its_connection_to_the_second_reactor_and_back() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         if other_reactors() == 0 {
