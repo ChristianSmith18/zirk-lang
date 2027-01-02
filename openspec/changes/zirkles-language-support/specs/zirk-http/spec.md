@@ -107,6 +107,11 @@ happens only before the program serves SHALL NOT count.
 - **WHEN** a route makes an object that keeps the shared application, and writes only in that object
 - **THEN** the route may run on another thread
 
+#### Scenario: A list that the request makes
+- **WHEN** a middleware makes a list of texts and adds to it, and the router that requests share has lists of the same type
+- **THEN** the route may run on another thread
+- **AND** it may not when that list can also be one that requests share
+
 #### Scenario: A stored function that changes something shared
 - **WHEN** a route calls the functions of a list and one of them changes a shared object
 - **THEN** the route, and every route that reads that object, runs on the thread of the program
@@ -120,7 +125,8 @@ A server SHALL answer a request without the thread of the program when the
 compiler proved that neither its route nor what runs around the routes needs that
 thread. Status, headers, body, order of the middleware, and limits MUST be the
 same as on the thread of the program. A route that needs the program SHALL run
-there, one at a time with every other function that does.
+there, one at a time with every other function that does. A machine with few
+processors SHALL answer on all of them.
 
 #### Scenario: Short routes and one that counts
 - **WHEN** many connections ask at once for a route that only computes and for one that adds to a shared counter
@@ -186,6 +192,17 @@ A body that a producer gives SHALL NOT have a limit for its whole size, and the 
 - **WHEN** a handler moves the file to a path that the program may not write
 - **THEN** it gets `FileError.PermissionDenied`, and the file goes away with the request
 
+### Requirement: The bodies of a server share a bounded memory
+A server SHALL bound what the HTTP/1.1 and HTTP/2 bodies of all its connections
+hold together. A body of up to 64 KiB SHALL be received without waiting. A larger
+one SHALL first take room for all it may need, in order of arrival, without being
+read while it waits, and SHALL be answered `503` with `Retry-After` when it gets
+none within 30 seconds.
+
+#### Scenario: More large bodies than fit
+- **WHEN** several connections send large bodies and only one fits
+- **THEN** they are received one after the other, each is answered, and small ones do not wait
+
 ## MODIFIED Requirements
 
 ### Requirement: Multipart form parsing is bounded and binary safe
@@ -206,14 +223,3 @@ Servers SHALL parse `multipart/form-data` only when one valid content type and b
 #### Scenario: Multipart framing or limits are invalid
 - **WHEN** a body has malformed framing, invalid disposition metadata, or exceeds a configured bound
 - **THEN** parsing returns a typed protocol or limit error without exposing partial parts
-
-### Requirement: The bodies of a server share a bounded memory
-A server SHALL bound what the HTTP/1.1 and HTTP/2 bodies of all its connections
-hold together. A body of up to 64 KiB SHALL be received without waiting. A larger
-one SHALL first take room for all it may need, in order of arrival, without being
-read while it waits, and SHALL be answered `503` with `Retry-After` when it gets
-none within 30 seconds.
-
-#### Scenario: More large bodies than fit
-- **WHEN** several connections send large bodies and only one fits
-- **THEN** they are received one after the other, each is answered, and small ones do not wait

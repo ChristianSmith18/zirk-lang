@@ -1160,7 +1160,7 @@ When also what runs around the routes depends on nothing that a request changes,
 which the first line of `zirk info FILE --routes` tells, the server answers the
 whole request away from the program: the middleware, the search of the route, and
 the short functions run on the thread that received the request. This holds for
-HTTP/1.1 without TLS, on a machine with four processors or more. Lines printed to
+HTTP/1.1 without TLS, on a machine with two processors or more. Lines printed to
 the console by several requests may then come in any order, and each line stays
 whole. A route that needs the program still runs there, one request at a time.
 

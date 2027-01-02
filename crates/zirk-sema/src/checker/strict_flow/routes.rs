@@ -165,6 +165,16 @@ struct Reachable {
     unknown: Vec<(Span, String)>,
 }
 
+/// What the rest of the program does while routes answer.
+struct Beside {
+    /// The bodies that run outside every request.
+    outside: HashSet<Body>,
+    /// What is written, by the value, and whether only requests write it.
+    writes: HashMap<usize, Vec<(Write, bool)>>,
+    /// The operations that need their task, with the bodies around each one.
+    operations: Vec<(Vec<Body>, Span, String)>,
+}
+
 impl<'a> Walk<'a, '_> {
     /// The running body does something that must stay on its thread, or that
     /// is not known to be safe on another.
@@ -704,6 +714,11 @@ impl<'a> Walk<'a, '_> {
                 (around, at, operation.to_string())
             })
             .collect();
+        let beside = Beside {
+            outside,
+            writes: others,
+            operations,
+        };
         let apart = self.apart();
         let none = HashSet::new();
         let mut servers = Vec::new();
@@ -716,9 +731,7 @@ impl<'a> Walk<'a, '_> {
             let obstacles = self.obstacles_of(
                 &route,
                 if route.runs_others() { &apart } else { &none },
-                &outside,
-                &others,
-                &operations,
+                &beside,
                 &mut answered,
             );
             let answers = if route.is_server {
@@ -744,9 +757,7 @@ impl<'a> Walk<'a, '_> {
         &mut self,
         route: &RouteSite,
         apart: &HashSet<Body>,
-        outside: &HashSet<Body>,
-        others: &HashMap<usize, Vec<(Write, bool)>>,
-        operations: &[(Vec<Body>, Span, String)],
+        beside: &Beside,
         answered: &mut places::Answered,
     ) -> Vec<RouteObstacle> {
         let program_side =
@@ -758,7 +769,7 @@ impl<'a> Walk<'a, '_> {
                 reason: "its function is a value the compiler cannot follow".to_owned(),
             });
         } else {
-            let mut reachable = self.known_reachable(route.body, outside, apart);
+            let mut reachable = self.known_reachable(route.body, &beside.outside, apart);
             for (at, reason) in std::mem::take(&mut reachable.unknown) {
                 obstacles.push(RouteObstacle {
                     at: program_side(self, at),
@@ -773,7 +784,7 @@ impl<'a> Walk<'a, '_> {
                     });
                 }
             }
-            for (around, at, operation) in operations {
+            for (around, at, operation) in &beside.operations {
                 if around.iter().any(|body| reachable.seen.contains(body)) {
                     obstacles.push(RouteObstacle {
                         at: program_side(self, *at),
@@ -781,13 +792,12 @@ impl<'a> Walk<'a, '_> {
                     });
                 }
             }
-            let shared = self.shared_by_route(route.body, &reachable, outside);
+            let shared = self.shared_by_route(route.body, &reachable, &beside.outside);
             self.shared_writes(
                 route,
                 &reachable.bodies,
                 shared,
-                outside,
-                others,
+                beside,
                 answered,
                 &mut obstacles,
             );
@@ -808,8 +818,7 @@ impl<'a> Walk<'a, '_> {
         route: &RouteSite,
         bodies: &[Body],
         shared: Captured,
-        outside: &HashSet<Body>,
-        others: &HashMap<usize, Vec<(Write, bool)>>,
+        beside: &Beside,
         answered: &mut places::Answered,
         obstacles: &mut Vec<RouteObstacle>,
     ) {
@@ -840,7 +849,7 @@ impl<'a> Walk<'a, '_> {
             let Some(writes) = placed.get(body) else {
                 continue;
             };
-            let in_request = !outside.contains(body);
+            let in_request = !beside.outside.contains(body);
             for write in writes {
                 let class = self.graph.find(write.node);
                 if let Some((name, starts)) = names.get(&class)
@@ -859,7 +868,7 @@ impl<'a> Walk<'a, '_> {
         let of_route = |(node, _): &(&usize, &Vec<(Write, bool)>)| {
             !own.contains(node) && self.graph.nodes[**node].routes.contains(route.id)
         };
-        for (&node, (write, in_request)) in (others.iter().filter(of_route))
+        for (&node, (write, in_request)) in (beside.writes.iter().filter(of_route))
             .flat_map(|(node, writes)| writes.iter().map(move |write| (node, write)))
         {
             let named = names.get(&node);
