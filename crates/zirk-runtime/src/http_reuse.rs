@@ -249,10 +249,6 @@ impl KeptConnection {
         state.in_flight
     }
 
-    pub(crate) fn has_served(&self) -> bool {
-        self.state().served > 0
-    }
-
     /// Whether the connection stays open after the current response. If it
     /// does, its next request has already been admitted.
     pub(crate) fn admit_another(&self) -> bool {
