@@ -197,12 +197,24 @@ fn registry<T>() -> Registry<T> {
     Registry::default()
 }
 
+fn secure_server_registry<T>() -> Registry<T> {
+    crate::network_hooks::on_task_end_close_secure_servers(close_secure_servers);
+    let _ = crate::http_serve::SECURE_SERVERS.set(crate::http_serve::SecureServers {
+        listener: take_secure_listener,
+        stream: take_secure_stream,
+    });
+    registry()
+}
+
 fn streams() -> &'static Registry<OwnedTcpStream> {
     STREAMS.get_or_init(registry)
 }
 
 fn tls_streams() -> &'static Registry<OwnedTlsStream> {
-    TLS_STREAMS.get_or_init(registry)
+    TLS_STREAMS.get_or_init(|| {
+        crate::network_hooks::on_task_end_close_secure_clients(close_secure_clients);
+        registry()
+    })
 }
 
 fn listeners() -> &'static Registry<OwnedTcpListener> {
@@ -222,11 +234,11 @@ fn local_listeners() -> &'static Registry<OwnedLocalListener> {
 }
 
 fn tls_listeners() -> &'static Registry<OwnedTlsListener> {
-    TLS_LISTENERS.get_or_init(registry)
+    TLS_LISTENERS.get_or_init(secure_server_registry)
 }
 
 fn tls_server_streams() -> &'static Registry<OwnedTlsStream> {
-    TLS_SERVER_STREAMS.get_or_init(registry)
+    TLS_SERVER_STREAMS.get_or_init(secure_server_registry)
 }
 
 /// Publishes an owned network resource only while its registry is below the
@@ -252,10 +264,16 @@ pub(crate) fn close_task_streams(owner: TaskId) {
     drop_owned(&LOCAL_LISTENERS, |entry| entry.owner == owner);
     drop_owned(&UDP_SOCKETS, |entry| entry.owner == owner);
     drop_owned(&STREAMS, |entry| entry.owner == owner);
+    drop_owned(&LISTENERS, |entry| entry.owner == owner);
+}
+
+fn close_secure_clients(owner: TaskId) {
     drop_owned(&TLS_STREAMS, |entry| entry.owner == owner);
+}
+
+fn close_secure_servers(owner: TaskId) {
     drop_owned(&TLS_SERVER_STREAMS, |entry| entry.owner == owner);
     drop_owned(&TLS_LISTENERS, |entry| entry.owner == owner);
-    drop_owned(&LISTENERS, |entry| entry.owner == owner);
 }
 
 /// Handles by number, in a table that exists once the program opens the first.
@@ -651,11 +669,9 @@ pub(crate) fn with_listener_for_http<T>(
 
     let owner = crate::executor::current_task();
     let listener = if secure {
-        let mut registry = tls_listeners()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = registry.get_mut(&handle).filter(|e| e.owner == owner)?;
-        Listener::Tls(entry.listener.take()?)
+        Listener::Tls((crate::http_serve::SECURE_SERVERS.get()?.listener)(
+            handle, owner,
+        )?)
     } else {
         let mut registry = listeners()
             .lock()
@@ -673,16 +689,52 @@ pub(crate) fn with_listener_for_http<T>(
                 entry.listener = Some(listener);
             }
         }
-        Listener::Tls(listener) => {
-            let mut registry = tls_listeners()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = registry.get_mut(&handle) {
-                entry.listener = Some(listener);
-            }
-        }
+        Listener::Tls(listener) => listener.give_back(handle),
     }
     Some(result)
+}
+
+fn take_secure_listener(
+    handle: u64,
+    owner: TaskId,
+) -> Option<Box<dyn crate::http_serve::SecureListener>> {
+    let mut registry = tls_listeners()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = registry.get_mut(&handle).filter(|e| e.owner == owner)?;
+    Some(Box::new(entry.listener.take()?))
+}
+
+impl crate::http_serve::SecureListener for TlsListener {
+    fn socket(&self) -> &tokio::net::TcpListener {
+        self.socket()
+    }
+
+    fn pending(
+        &self,
+        stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
+    ) -> Box<dyn crate::http_serve::PendingSecure> {
+        Box::new(self.pending(stream, peer))
+    }
+
+    fn give_back(self: Box<Self>, handle: u64) {
+        let mut registry = tls_listeners()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = registry.get_mut(&handle) {
+            entry.listener = Some(*self);
+        }
+    }
+}
+
+impl crate::http_serve::PendingSecure for crate::network_transport::PendingTlsStream {
+    fn handshake(
+        self: Box<Self>,
+        timeout: std::time::Duration,
+    ) -> Result<crate::http_runtime::HttpServerIo, NetworkTransportError> {
+        (*self).handshake(timeout).map(Into::into)
+    }
 }
 
 /// Transfers one owner-task TCP stream into the HTTP server adapter. The
@@ -702,7 +754,14 @@ pub(crate) fn take_tcp_stream_for_http(handle: u64) -> Result<TcpStream, i32> {
 }
 
 /// Transfers one owner-task accepted TLS stream into the HTTP adapter.
-pub(crate) fn take_tls_server_stream_for_http(handle: u64) -> Result<TlsServerStream, i32> {
+pub(crate) fn take_tls_server_stream_for_http(
+    handle: u64,
+) -> Result<crate::http_runtime::HttpServerIo, i32> {
+    // Without the functions of TLS no handle of this kind exists.
+    (crate::http_serve::SECURE_SERVERS.get().ok_or(11)?.stream)(handle)
+}
+
+fn take_secure_stream(handle: u64) -> Result<crate::http_runtime::HttpServerIo, i32> {
     let owner = crate::executor::current_task();
     let mut registry = tls_server_streams()
         .lock()
@@ -715,7 +774,7 @@ pub(crate) fn take_tls_server_stream_for_http(handle: u64) -> Result<TlsServerSt
     }
     let entry = registry.remove(&handle).expect("checked TLS server handle");
     match entry.stream {
-        TlsStreamKind::Server(stream) => Ok(stream),
+        TlsStreamKind::Server(stream) => Ok(stream.into()),
         TlsStreamKind::Client(_) => Err(11),
     }
 }

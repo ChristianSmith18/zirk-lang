@@ -412,6 +412,19 @@ type UpgradePreparer = fn(u64, &str, &[u8]) -> Result<String, TcpApiError>;
 /// them into every program that uses TCP.
 static UPGRADE_PREPARER: std::sync::OnceLock<UpgradePreparer> = std::sync::OnceLock::new();
 
+/// The connections with TLS.
+fn secure_operation(op: i32, handle: u64, text: &str) -> Result<String, i32> {
+    match op {
+        54 => with_tls_stream(handle, |stream| {
+            Ok(matches!(stream, TlsStreamKind::Client(client) if client.resumed()).to_string())
+        })
+        .map_err(tls_error_code),
+        _ => tls_operation(op, handle, text).map_err(tls_error_code),
+    }
+}
+
+/// What carries neither TLS nor DNS: addresses, options, TCP, UDP and local
+/// connections.
 fn operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<String, i32> {
     match op {
         99 => {
@@ -421,16 +434,11 @@ fn operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<Stri
             let prepare = UPGRADE_PREPARER.get().ok_or(INVALID_ADDRESS)?;
             prepare(handle, text, &data).map_err(tls_error_code)
         }
-        54 => with_tls_stream(handle, |stream| {
-            Ok(matches!(stream, TlsStreamKind::Client(client) if client.resumed()).to_string())
-        })
-        .map_err(tls_error_code),
         10..=29 => address_operation(op, text),
         30 => SocketOptions::parse(text)
             .map(|_| text.to_owned())
             .map_err(option_error),
         40..=49 => tcp_operation(op, handle, text).map_err(error_code),
-        50..=59 => tls_operation(op, handle, text).map_err(tls_error_code),
         60..=69 => udp_operation(op, handle, text).map_err(error_code),
         70..=79 => local_operation(op, handle, text).map_err(local_error_code),
         80 => Ok(cause_lines()),
@@ -527,7 +535,8 @@ unsafe fn run(
     unsafe { out.write(outcome) };
 }
 
-/// Runs one `std.net` operation whose success value is a `String`.
+/// Runs one `std.net` operation whose success value is a `String`. Packages
+/// made before the entries below call it for all of them.
 ///
 /// # Safety
 /// `text` must be a live Zirk `String`, `data` a live `Array<Byte>`, and `out`
@@ -540,7 +549,42 @@ pub unsafe extern "C" fn zirk_network_operation(
     data: *mut c_void,
     out: *mut HttpUrlOut,
 ) {
+    unsafe {
+        run(op, text, out, |text| match op {
+            50..=59 => secure_operation(op, handle, text),
+            _ => operation(op, handle, text, data),
+        })
+    };
+}
+
+/// The operations without TLS or DNS.
+///
+/// # Safety
+/// As [`zirk_network_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_network_plain_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
     unsafe { run(op, text, out, |text| operation(op, handle, text, data)) };
+}
+
+/// The operations of connections with TLS.
+///
+/// # Safety
+/// As [`zirk_network_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_network_tls_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    _data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe { run(op, text, out, |text| secure_operation(op, handle, text)) };
 }
 
 /// The typed DNS operations.

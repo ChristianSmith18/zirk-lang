@@ -1471,21 +1471,23 @@ queue, and each worker iteration yields after at most 64 KiB of output.
 Synchronous codec polling has a cumulative two-second CPU budget per body.
 Invalid and unsupported codings fail closed.
 
-The server negotiates `br`, `gzip`, and `deflate` for buffered responses up to
-16 MiB, compresses on a Tokio worker, adds `Vary: Accept-Encoding`, and drops
-the original `ETag` and `Content-Length` before Hyper writes the encoded
+The server negotiates `gzip` and `deflate` for buffered responses up to 16 MiB,
+compresses on a Tokio worker, adds `Vary: Accept-Encoding`, and drops the
+original `ETag` and `Content-Length` before Hyper writes the encoded
 representation. It also compresses streaming channel and producer responses
 incrementally, with one input fragment and two output fragments queued at a
 time. Generated producers continue to run on their owning Zirk task; the codec
-runs on Tokio workers. A request without `Accept-Encoding` gets the response
-uncompressed, and so does a buffered response under 512 bytes unless the client
-forbids identity. The codec applies a cumulative two-second CPU budget per
-body, excluding async waits. It returns an empty 406 response when identity
-is forbidden and no supported coding is acceptable. The server incrementally
-decodes stacked `Content-Encoding` layers on incoming requests before
-dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
-expanded, ratio, time and queue bounds; receiving and decoding a request body
-share one 60-second deadline.
+runs on Tokio workers. It does not encode with `br`, which costs about a
+hundred times the work of `gzip` for responses a sixth smaller; a client that
+accepts only `br` gets the response uncompressed. A request without
+`Accept-Encoding` gets the response uncompressed, and so does a buffered
+response under 512 bytes unless the client forbids identity. The codec applies
+a cumulative two-second CPU budget per body, excluding async waits. It returns
+an empty 406 response when identity is forbidden and no supported coding is
+acceptable. The server incrementally decodes stacked `Content-Encoding` layers
+on incoming requests before dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3,
+with the same compressed, expanded, ratio, time and queue bounds; receiving and
+decoding a request body share one 60-second deadline.
 Invalid or truncated coding data fails with a typed protocol error, and a server
 answers `400` to it, or `415` to a coding it does not know; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
