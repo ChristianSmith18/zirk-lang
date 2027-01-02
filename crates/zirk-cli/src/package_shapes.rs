@@ -51,6 +51,9 @@ pub(crate) fn join(module: &mut Module, packages: &[&PortablePackageLink]) -> Re
             let mut found = Vec::new();
             for (key, at) in of_package(&package.package, seen, seen_names[of].iter()) {
                 match made.get(&key) {
+                    // Each module counts its own instances of a generic enum.
+                    // They are compared where a field holds one.
+                    _ if of == 2 && instance_of(&key.1).is_some() => {}
                     Some(&made) => found.push((key.1, at, made)),
                     // The package may have no such instance of a generic one.
                     None if key.1.contains('<') => {}
@@ -99,8 +102,42 @@ pub(crate) fn join(module: &mut Module, packages: &[&PortablePackageLink]) -> Re
 
 fn fields<'a>(module: &Module, fields: &'a [ObjectField]) -> Vec<(&'a str, String)> {
     (fields.iter())
-        .map(|field| (field.name.as_str(), type_key(module, field.ty)))
+        .map(|field| (field.name.as_str(), key(module, field.ty, &mut Vec::new())))
         .collect()
+}
+
+/// The generic enum that `name` is an instance of: a module calls them by its
+/// own count, as in `Option$5`.
+fn instance_of(name: &str) -> Option<&str> {
+    let end = name.trim_end_matches(|it: char| it.is_ascii_digit());
+    (end.len() < name.len()).then(|| end.strip_suffix('$').or(end.strip_prefix('$')))?
+}
+
+/// The key of a type, with what each instance of a generic enum holds in place
+/// of its number. `within` has the instances that this one is part of.
+fn key(module: &Module, ty: IrType, within: &mut Vec<usize>) -> String {
+    let mut text = type_key(module, ty);
+    for (id, layout) in module.enums.iter().enumerate() {
+        let Some(name) = instance_of(&layout.name) else {
+            continue;
+        };
+        let numbered = type_key(module, IrType::Enum(id as u32));
+        if !text.contains(&numbered) {
+            continue;
+        }
+        let held = if within.contains(&id) {
+            "itself".to_owned()
+        } else {
+            within.push(id);
+            let held = (layout.fields.iter())
+                .map(|field| format!("{}: {}", field.name, key(module, field.ty, within)))
+                .collect::<Vec<_>>();
+            within.pop();
+            format!("{} {:?}", held.join(", "), layout.variants)
+        };
+        text = text.replace(&numbered, &format!("Enum({name}: {held})"));
+    }
+    text
 }
 
 /// Whether two tables have the same methods in the same places. The rest of a

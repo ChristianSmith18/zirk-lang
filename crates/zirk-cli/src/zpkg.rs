@@ -362,6 +362,7 @@ pub fn build_portable_api(
         &[],
         &mut declarations,
     );
+    leave_out_unreachable(&mut declarations, &frontend.program)?;
     let own_names = own_names(&frontend.program);
     let module_imports = frontend
         .program
@@ -1168,7 +1169,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
     crate::precompiled::leave_out_unused_library(&mut module, &manifest.name, &exports)
         .map_err(|error| ProjectError(format!("could not read package IR: {error}")))?;
     let (generic_source_files, generic_templates) =
-        build_generic_templates(&frontend, project_root)?;
+        build_generic_templates(&frontend, project_root, &api)?;
     zirk_ir::verify(&module).map_err(|errors| {
         ProjectError(format!(
             "package portable IR failed verification: {}",
@@ -1373,6 +1374,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
 fn build_generic_templates(
     frontend: &crate::frontend::FrontendResult,
     project_root: &Path,
+    api: &PortableApi,
 ) -> Result<(Vec<PortableGenericSourceFile>, Vec<PortableGenericTemplate>), ProjectError> {
     let root = project_root.canonicalize().map_err(|error| {
         ProjectError(format!(
@@ -1423,6 +1425,18 @@ fn build_generic_templates(
 
     let mut templates = Vec::new();
     collect_generic_templates_program(&frontend.program, &[], &source_paths, &mut templates);
+    fn names<'a>(
+        declarations: &'a [TypedApiDeclaration],
+        output: &mut std::collections::BTreeSet<&'a str>,
+    ) {
+        for declaration in declarations {
+            output.insert(&declaration.name);
+            names(&declaration.nested, output);
+        }
+    }
+    let mut described = std::collections::BTreeSet::new();
+    names(&api.declarations, &mut described);
+    templates.retain(|it| described.contains(it.owner.as_deref().unwrap_or(&it.name)));
     let mut reexport_targets = std::collections::BTreeSet::new();
     for reexport in &frontend.program.module_reexports {
         let Some((source_file, _)) = source_paths.get(&reexport.span.file.0) else {
@@ -2140,8 +2154,14 @@ pub(crate) fn rewrite_ir_symbol_values(
         serde_json::Value::Object(fields) => {
             for (key, value) in fields {
                 // A `binding` names a host operation, which keeps its name even
-                // when a library function shares it.
-                if !matches!(key.as_str(), "strings" | "externs" | "binding") {
+                // when a library function shares it. So do the fields of a type
+                // and the methods that a contract asks for.
+                let is_contracts = key == "contracts"
+                    && (value.as_array())
+                        .is_some_and(|all| all.iter().all(|it| it.get("contract").is_none()));
+                if !matches!(key.as_str(), "strings" | "externs" | "binding" | "fields")
+                    && !is_contracts
+                {
                     rewrite_ir_symbol_values(value, symbols);
                 }
             }
@@ -2150,7 +2170,6 @@ pub(crate) fn rewrite_ir_symbol_values(
     }
 }
 
-#[cfg(feature = "backend")]
 #[cfg(feature = "backend")]
 fn canonicalize_portable_module(module: &mut zirk_ir::Module) {
     // Lowering may visit independent declarations and intern literals through
@@ -3924,6 +3943,76 @@ fn collect_package_documentation(
             entries.insert(name.to_owned(), ("documentation".into(), bytes));
         }
     }
+    Ok(())
+}
+
+/// Leaves out the types that no shared declaration leads to. A program never
+/// holds one, or only as a shared type that it extends or implements.
+fn leave_out_unreachable(
+    declarations: &mut Vec<TypedApiDeclaration>,
+    program: &zirk_ast::Program,
+) -> Result<(), ProjectError> {
+    fn words<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => found.extend(
+                text.split(|it: char| it != '_' && !it.is_alphanumeric())
+                    .filter(|it| !it.is_empty()),
+            ),
+            serde_json::Value::Array(values) => values.iter().for_each(|it| words(it, found)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|it| words(it, found)),
+            _ => {}
+        }
+    }
+    // The program compiles the body of a generic declaration, so what it names
+    // counts as well.
+    fn bodies_of(
+        program: &zirk_ast::Program,
+        output: &mut BTreeMap<String, Vec<serde_json::Value>>,
+    ) -> Result<(), serde_json::Error> {
+        for function in program
+            .functions
+            .iter()
+            .filter(|it| !it.type_params.is_empty())
+        {
+            let bodies = output.entry(function.name.name.clone()).or_default();
+            bodies.push(serde_json::to_value(function)?);
+        }
+        for class in &program.classes {
+            let is_generic = !class.type_params.is_empty();
+            if is_generic || class.methods.iter().any(|it| !it.type_params.is_empty()) {
+                let bodies = output.entry(class.name.name.clone()).or_default();
+                bodies.push(serde_json::to_value(class)?);
+            }
+        }
+        for contract in &program.contracts {
+            let bodies = output.entry(contract.name.name.clone()).or_default();
+            bodies.push(serde_json::to_value(contract)?);
+        }
+        (program.modules.iter()).try_for_each(|module| bodies_of(&module.body, output))
+    }
+    let failed = |error| ProjectError(format!("could not read the package API: {error}"));
+    let mut by_name = BTreeMap::new();
+    bodies_of(program, &mut by_name).map_err(failed)?;
+    for declaration in declarations.iter() {
+        let value = serde_json::to_value(declaration).map_err(failed)?;
+        by_name
+            .entry(declaration.name.clone())
+            .or_default()
+            .push(value);
+    }
+    let mut pending = (declarations.iter())
+        .filter(|it| it.visibility == "public")
+        .map(|it| it.name.as_str())
+        .collect::<Vec<_>>();
+    let mut reached = std::collections::BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if let Some((name, values)) = by_name.get_key_value(name)
+            && reached.insert(name.clone())
+        {
+            values.iter().for_each(|value| words(value, &mut pending));
+        }
+    }
+    declarations.retain(|it| it.visibility == "public" || reached.contains(&it.name));
     Ok(())
 }
 
