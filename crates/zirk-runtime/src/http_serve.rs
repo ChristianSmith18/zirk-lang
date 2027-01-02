@@ -64,6 +64,8 @@ pub(crate) struct Limits {
     pub max_handlers: usize,
     /// Whether that includes the ones that run on other threads.
     pub counts_elsewhere: bool,
+    /// Whether the whole answer may run on any thread.
+    pub shared: bool,
     /// Time a peer has to finish the handshake and send its request headers.
     pub header_timeout: Duration,
     /// Time admitted requests get after a shutdown request.
@@ -200,9 +202,12 @@ pub(crate) fn serve_listener<H>(
     handler: H,
 ) -> Result<u64, HttpRuntimeError>
 where
-    H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
+    H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
 {
     let places = Arc::new(Semaphore::new(limits.max_handlers));
+    if limits.shared {
+        crate::network_future::answer_on_reactors();
+    }
     let mut tasks = Vec::new();
     let budget = Budget::new(limits.max_accepted);
     let (phase, phase_updates) = tokio::sync::watch::channel(Phase::Open);
@@ -211,6 +216,13 @@ where
         phase: phase_updates,
         streams: Arc::new(Semaphore::new(limits.max_handlers.max(LEAST_STREAMS))),
         bodies: crate::http_body_memory::BodyMemory::new(&limits.server),
+        here: limits.shared.then(|| {
+            crate::http_here::Here::new(
+                Arc::clone(&places),
+                Arc::new(handler.clone()),
+                limits.counts_elsewhere,
+            )
+        }),
     });
     let enter = |next| {
         phase.send_if_modified(|current| std::mem::replace(current, next) != next);
@@ -319,7 +331,7 @@ fn serve_pending(
     pending: Pending,
     header_timeout: Duration,
     limits: ServerLimits,
-    reuse: Option<Reuse>,
+    mut reuse: Option<Reuse>,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
     let (stream, secure) =
@@ -337,6 +349,9 @@ fn serve_pending(
             ),
         };
     let client = stream.client();
+    if let Some(here) = reuse.as_mut().and_then(|reuse| reuse.here.as_mut()) {
+        here.client = client;
+    }
     let handler = move |mut request: HttpRequestValues| {
         request.client = client;
         handler(request)
@@ -452,6 +467,7 @@ mod tests {
                         steps: RefCell::new(steps.into()),
                     };
                     let limits = Limits {
+                        shared: false,
                         max_accepted: 100,
                         reuse: false,
                         max_connections: 4,

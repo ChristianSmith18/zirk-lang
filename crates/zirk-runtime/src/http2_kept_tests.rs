@@ -19,6 +19,7 @@ fn limits() -> Limits {
         max_connections: 8,
         max_handlers: 64,
         counts_elsewhere: true,
+        shared: false,
         header_timeout: Duration::from_secs(5),
         drain_timeout: Duration::from_secs(5),
         server: ServerLimits::default(),
@@ -29,7 +30,7 @@ fn limits() -> Limits {
 /// serving call returned, too.
 fn serve<T: Send + 'static>(
     limits: Limits,
-    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
     client: impl AsyncFnOnce(SocketAddr, watch::Sender<bool>) -> T + Send + 'static,
 ) -> (Result<u64, HttpRuntimeError>, T) {
     serve_with(false, limits, handler, client)
@@ -38,7 +39,7 @@ fn serve<T: Send + 'static>(
 fn serve_with<T: Send + 'static>(
     tls: bool,
     limits: Limits,
-    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
     client: impl AsyncFnOnce(SocketAddr, watch::Sender<bool>) -> T + Send + 'static,
 ) -> (Result<u64, HttpRuntimeError>, T) {
     let _gc_guard = crate::collector::test_support::test_guard();

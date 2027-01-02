@@ -64,12 +64,12 @@ mod beside {
     }
 
     /// One for each reactor.
-    static WOKEN: [Mutex<Woken>; 2] = [const {
+    static WOKEN: [Mutex<Woken>; super::MOST_REACTORS] = [const {
         Mutex::new(Woken {
             operations: VecDeque::new(),
             runner: None,
         })
-    }; 2];
+    }; super::MOST_REACTORS];
 
     fn woken(reactor: usize) -> MutexGuard<'static, Woken> {
         WOKEN[reactor]
@@ -154,6 +154,17 @@ mod beside {
     /// Polls every woken operation of `reactor`. `context` is woken when there
     /// are more.
     pub(super) fn poll(reactor: usize, context: &Context<'_>) {
+        /// What the operations answered here joined the collector, which must
+        /// not wait for a thread that waits for the system.
+        struct Turn;
+
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                crate::http_here::leave();
+            }
+        }
+
+        let _turn = (reactor > 0).then_some(Turn);
         for _ in 0..ROUNDS {
             let operations = {
                 let mut woken = woken(reactor);
@@ -419,29 +430,64 @@ pub(crate) fn processors() -> usize {
 /// The program, both reactors, and one for everything else.
 const PROCESSORS_FOR_TWO: usize = 4;
 
-/// Starts the reactor that shares the connections of a busy server. There is
-/// none where it would only take time from the thread that runs the program.
-fn has_second_reactor() -> bool {
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    *STARTED.get_or_init(|| {
-        processors() >= PROCESSORS_FOR_TWO
-            && tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .and_then(|reactor| {
-                    std::thread::Builder::new()
-                        .name("zirk-network-reactor-2".to_owned())
-                        .spawn(move || {
-                            REACTOR.set(1);
-                            reactor.block_on(std::future::poll_fn(|context| {
-                                beside::poll(1, context);
-                                Poll::<()>::Pending
-                            }));
-                        })
-                })
-                .is_ok()
+/// The first reactor and the most that share the connections of a busy server.
+const MOST_REACTORS: usize = 9;
+
+/// Reactors besides the first, started when a busy server needs them. There are
+/// none where they would only take time from the thread that runs the program.
+/// One is enough while that thread answers every request; those that answer by
+/// themselves are more.
+fn other_reactors() -> usize {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    static MORE: OnceLock<usize> = OnceLock::new();
+    if !*ONE.get_or_init(|| processors() >= PROCESSORS_FOR_TWO && start_reactor(1)) {
+        return 0;
+    }
+    if !ANSWERS_HERE.load(Ordering::Relaxed) {
+        return 1;
+    }
+    *MORE.get_or_init(|| {
+        let most = (processors() / 2).min(MOST_REACTORS);
+        1 + (2..most)
+            .take_while(|&number| start_reactor(number))
+            .count()
     })
+}
+
+fn start_reactor(number: usize) -> bool {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .and_then(|reactor| {
+            std::thread::Builder::new()
+                .name(format!("zirk-network-reactor-{}", number + 1))
+                .stack_size(REACTOR_STACK_BYTES)
+                .spawn(move || {
+                    REACTOR.set(number);
+                    reactor.block_on(std::future::poll_fn(|context| {
+                        beside::poll(number, context);
+                        Poll::<()>::Pending
+                    }));
+                })
+        })
+        .is_ok()
+}
+
+/// A function of the program recurses as deep as in a task, above what the
+/// protocol uses.
+const REACTOR_STACK_BYTES: usize = crate::context::DEFAULT_TASK_STACK_BYTES + (512 << 10);
+
+/// Whether a server answers on the threads of the reactors.
+static ANSWERS_HERE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn answer_on_reactors() {
+    ANSWERS_HERE.store(true, Ordering::Relaxed);
+}
+
+/// Whether this thread runs a reactor that the program never runs.
+pub(crate) fn runs_a_reactor() -> bool {
+    REACTOR.get() != 0
 }
 
 thread_local! {
@@ -457,10 +503,20 @@ static SHARING: AtomicUsize = AtomicUsize::new(0);
 /// become active, so the idle ones do not count.
 fn reactor_in(sharing: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    if sharing % 2 == 1 && has_second_reactor() {
-        NEXT.fetch_add(1, Ordering::Relaxed) % 2
+    let others = if sharing % 2 == 1 {
+        other_reactors()
     } else {
         0
+    };
+    if others == 0 {
+        return 0;
+    }
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    if ANSWERS_HERE.load(Ordering::Relaxed) {
+        // The first one answers nothing by itself.
+        1 + next % others
+    } else {
+        next % (others + 1)
     }
 }
 
@@ -1373,7 +1429,7 @@ mod tests {
     #[test]
     fn a_stream_follows_its_connection_to_the_second_reactor_and_back() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if !has_second_reactor() {
+        if other_reactors() == 0 {
             return;
         }
         struct Stream(MovingStream);

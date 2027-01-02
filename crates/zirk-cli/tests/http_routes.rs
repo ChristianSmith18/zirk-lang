@@ -150,6 +150,14 @@ fn users_json(): String throws JsonConversionError {
 
 /// What `zirk info --routes --json` answers about each route.
 fn verdicts(name: &str, main: &str) -> Vec<Value> {
+    answer(name, main)["routes"]
+        .as_array()
+        .expect("routes")
+        .clone()
+}
+
+/// The whole answer of `zirk info --routes --json`.
+fn answer(name: &str, main: &str) -> Value {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("http_routes");
     std::fs::create_dir_all(&directory).expect("workspace");
     let path = directory.join(format!("{name}.zrk"));
@@ -165,8 +173,7 @@ fn verdicts(name: &str, main: &str) -> Vec<Value> {
     let shown = String::from_utf8_lossy(&output.stdout);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{shown}{errors}");
-    let answer: Value = serde_json::from_str(&shown).expect("JSON");
-    answer["routes"].as_array().expect("routes").clone()
+    serde_json::from_str(&shown).expect("JSON")
 }
 
 /// `route(path, body)` for a function that answers what `body` says.
@@ -294,7 +301,7 @@ fn what_a_task_or_later_code_changes_is_not_independent() {
 fn what_needs_its_thread_or_an_order_is_not_independent() {
     let main = [
         "    inmut lock: Mutex<Int32> = Mutex(1);\n    mut channel: Channel<Int32> = Channel(4);\n    inmut work: Fn() => Int32 = (): Int32 => 1;\n    mut changing: Fn() => Int32 = work;\n    mut numbers: List<Int32> = [1, 2];\n",
-        &route("/no-console", "{ stdout.println(\"asked\"); return text(\"ok\"); }"),
+        &route("/ok-console", "{ stdout.println(\"asked\"); return text(\"ok\"); }"),
         &route("/no-file", "{ _ = File.exists(Path(\"a.txt\")); return text(\"ok\"); }"),
         &route("/no-client", "{ match URL.parse(\"http://127.0.0.1:1/\") { Ok(url) => { _ = HTTP.get(url); } Error(_) => {} } return text(\"ok\"); }"),
         &route("/no-environment", "text(Environment.get(\"HOME\") ?? \"none\")"),
@@ -463,4 +470,47 @@ fn what_changes_before_serving_is_fixed() {
     ]
     .concat();
     check("before", &main);
+}
+
+/// What runs around the routes is judged apart from the routes, which the
+/// program runs when they need it.
+#[test]
+fn what_runs_around_the_routes_is_judged_by_itself() {
+    let around = |name, middleware: &str| {
+        let main = [
+            "    inmut counter = Counter();\n    inmut lock: Mutex<Int32> = Mutex(1);\n    _ = router.add_middleware((request: HTTPRequest, next: HTTPNext): HTTPResponse => { ",
+            middleware,
+            " return next.proceed(request); });\n",
+            &route("/no-count", "text(counter.next().to_string())"),
+            &route("/ok-text", "text(\"ok\")"),
+        ]
+        .concat();
+        let answer = answer(name, &main);
+        let independent = answer["around"]["independent"]
+            .as_bool()
+            .expect("a verdict");
+        (independent, answer["around"]["obstacles"].to_string())
+    };
+    for (name, middleware) in [
+        ("around_nothing", ""),
+        ("around_log", "stdout.println(request.target());"),
+        ("around_own", "mut own: List<String> = []; push_to(own);"),
+    ] {
+        let (independent, obstacles) = around(name, middleware);
+        assert!(independent, "{middleware}: {obstacles}");
+    }
+    for (name, middleware) in [
+        ("around_writes", "_ = counter.next();"),
+        (
+            "around_reads",
+            "if counter.read() > 3 { return text(\"no\"); }",
+        ),
+        ("around_waits", "Timer.sleep(1ms);"),
+        (
+            "around_locks",
+            "_ = lock.with((value: Int32): Int32 => value);",
+        ),
+    ] {
+        assert!(!around(name, middleware).0, "{middleware}");
+    }
 }

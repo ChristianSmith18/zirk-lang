@@ -9,8 +9,15 @@
 use super::*;
 
 const PLACE: &str = "zirk_rt_route_place";
+/// As [`PLACE`], for a route that only the thread of the program may run.
+const PLACE_IN_PROGRAM: &str = "zirk_rt_route_place_in_program";
+const SERVER_IS_SHARED: &str = "zirk_rt_server_is_shared";
+const PATTERN: &str = "zirk_rt_route_pattern";
+const IN_PROGRAM: &str = "zirk_rt_route_in_program";
 const STARTED: &str = "zirk_rt_route_started";
 const ENDED: &str = "zirk_rt_route_ended";
+/// The number of a route whose time nobody asks for.
+const UNTIMED: u64 = u32::MAX as u64;
 /// The answer of [`PLACE`] that sends the request to another thread. Any other
 /// one is when the function started, or zero to leave it untimed.
 const ELSEWHERE: i128 = 1;
@@ -21,24 +28,29 @@ impl<'a> FunctionLowering<'a> {
     /// `handler`, or its wrapper when the checker found that several threads
     /// may run it and this build lets them.
     pub(super) fn share_route(&mut self, handler: Operand, span: Span) -> Operand {
-        let Some(&route) = self.checked.shared_routes.get(&span) else {
-            return handler;
+        let (route, place_of) = match self.checked.shared_routes.get(&span) {
+            Some(&route) => (route, PLACE),
+            None if self.checked.program_routes.contains(&span) => (UNTIMED, PLACE_IN_PROGRAM),
+            None if self.checked.program_patterns.contains(&span) => {
+                self.declare_route_runtime(PATTERN, vec![IrType::String], IrType::Void);
+                self.call_route_runtime(PATTERN, vec![handler], IrType::Void, span);
+                return handler;
+            }
+            None => return handler,
         };
+        if place_of == PLACE_IN_PROGRAM {
+            self.declare_route_runtime(IN_PROGRAM, Vec::new(), IrType::Void);
+            self.call_route_runtime(IN_PROGRAM, Vec::new(), IrType::Void, span);
+        }
         let IrType::Callable(shape) = self.type_of_operand(handler) else {
             return handler;
         };
         for (name, params, return_type) in [
-            (PLACE, vec![WORD], WORD),
+            (place_of, vec![WORD], WORD),
             (STARTED, Vec::new(), WORD),
             (ENDED, vec![WORD, WORD], IrType::Void),
         ] {
-            if !self.module.externs.iter().any(|known| known.name == name) {
-                self.module.externs.push(ExternFn {
-                    name: name.to_owned(),
-                    params,
-                    return_type,
-                });
-            }
+            self.declare_route_runtime(name, params, return_type);
         }
         let ClosureLayout {
             params, returns, ..
@@ -57,7 +69,7 @@ impl<'a> FunctionLowering<'a> {
             .collect();
         let wrapper = self.route_function(&target, &types, returns, span, |inner, given| {
             let number = inner.const_int_at(i128::from(route), WORD, span);
-            let place = inner.call_route_runtime(PLACE, vec![number], WORD, span);
+            let place = inner.call_route_runtime(place_of, vec![number], WORD, span);
             let place_slot = inner.spill(place, WORD, span);
             let other = inner.const_int_at(ELSEWHERE, WORD, span);
             let is_elsewhere = inner.emit(
@@ -101,6 +113,22 @@ impl<'a> FunctionLowering<'a> {
             IrType::Callable(layout),
             span,
         )
+    }
+
+    /// Tells the runtime that the server it starts next may answer on any thread.
+    pub(super) fn say_server_is_shared(&mut self, span: Span) {
+        self.declare_route_runtime(SERVER_IS_SHARED, Vec::new(), IrType::Void);
+        self.call_route_runtime(SERVER_IS_SHARED, Vec::new(), IrType::Void, span);
+    }
+
+    fn declare_route_runtime(&mut self, name: &str, params: Vec<IrType>, return_type: IrType) {
+        if !self.module.externs.iter().any(|known| known.name == name) {
+            self.module.externs.push(ExternFn {
+                name: name.to_owned(),
+                params,
+                return_type,
+            });
+        }
     }
 
     /// The function without parameters that a worker runs, which captures the

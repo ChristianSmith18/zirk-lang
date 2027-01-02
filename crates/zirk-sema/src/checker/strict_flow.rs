@@ -2913,11 +2913,14 @@ fn index_class<'p>(index: &mut Index<'p>, decl: &'p ClassDecl) {
 impl Checker<'_> {
     /// Rejects a program in which a value held by an `inmut::strict` binding
     /// can be modified.
-    pub(super) fn validate_strict_flow(&mut self, program: &Program) -> Vec<HttpRoute> {
+    pub(super) fn validate_strict_flow(
+        &mut self,
+        program: &Program,
+    ) -> (Vec<HttpRoute>, Vec<HttpRoute>) {
         // Every other diagnostic comes first: a direct write is already
         // reported where it happens.
         if self.sink.has_errors() {
-            return Vec::new();
+            return Default::default();
         }
         let mut index = Index::default();
         for function in &program.functions {

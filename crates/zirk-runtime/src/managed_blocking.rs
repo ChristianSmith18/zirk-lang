@@ -79,6 +79,12 @@ impl Workers {
         }))
     }
 
+    /// Whether one of these threads will run `job`.
+    pub(crate) fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        self.are_ready()
+            && (lock(&self.pool).as_ref()).is_some_and(|pool| pool.try_submit(job).is_ok())
+    }
+
     /// Whether these threads run, starting them if they do not. No where the
     /// system gives no more threads.
     pub(crate) fn are_ready(&self) -> bool {
@@ -446,10 +452,14 @@ pub unsafe extern "C-unwind" fn zirk_rt_thread_run(
     // ThreadRun instructions; the generated frame retains both closure and
     // output roots across this cooperative join.
     unsafe {
-        if crate::route_place::take_handed_over() {
-            crate::route_place::run_elsewhere(thunk, target, captures, result, exception)
-        } else {
-            run_managed_callback(thunk, target, captures, result, exception)
+        match crate::route_place::take_handed_over() {
+            Some(crate::route_place::Elsewhere::Worker) => {
+                crate::route_place::run_elsewhere(thunk, target, captures, result, exception)
+            }
+            Some(crate::route_place::Elsewhere::Program) => {
+                crate::http_here::run_in_program(thunk, target, captures, result, exception)
+            }
+            None => run_managed_callback(thunk, target, captures, result, exception),
         }
     }
 }

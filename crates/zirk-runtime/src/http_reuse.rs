@@ -81,6 +81,8 @@ pub(crate) struct Reuse {
     pub(crate) streams: Arc<Semaphore>,
     /// What the bodies of all the connections may hold.
     pub(crate) bodies: Arc<crate::http_body_memory::BodyMemory>,
+    /// How requests are answered without the program, where they may be.
+    pub(crate) here: Option<crate::http_here::Here>,
 }
 
 impl Reuse {
@@ -173,6 +175,10 @@ impl State {
 impl KeptConnection {
     pub(crate) fn bodies(&self) -> &Arc<crate::http_body_memory::BodyMemory> {
         &self.reuse.bodies
+    }
+
+    pub(crate) fn here(&self) -> Option<&crate::http_here::Here> {
+        self.reuse.here.as_ref()
     }
 
     pub(crate) fn new(

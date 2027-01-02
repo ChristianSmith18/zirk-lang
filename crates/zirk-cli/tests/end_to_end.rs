@@ -10542,6 +10542,136 @@ fn main(): Void {{
     spawn_listening_fixture(name, port, &source)
 }
 
+/// A server with a middleware and with routes of every kind: some that any
+/// thread may answer, short and long, and some that need the program.
+#[cfg(unix)]
+fn spawn_server_on_many_threads(name: &str, port: u16) -> std::process::Child {
+    let source = format!(
+        r#"
+import {{ HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+class Counter {{
+    mut count: Int32 = 0;
+    next(): Int32 {{
+        inmut before = this.count;
+        mut spent: Int32 = 0;
+        while spent < 200 {{ spent += 1; }}
+        this.count = before + 1;
+        return this.count;
+    }}
+}}
+fn text(value: String): HTTPResponse {{ return HTTPResponse.from_text(200, value); }}
+fn add_up(limit: Int64): Int64 {{
+    mut sum: Int64 = 0;
+    mut next: Int64 = 0;
+    while next < limit {{ sum = (sum + next * next) % 1000003; next += 1; }}
+    return sum;
+}}
+fn listed(name: String): String {{
+    mut names: List<String> = [];
+    mut index: Int32 = 0;
+    while index < 200 {{ names.add(name + "-" + index.to_string()); index += 1; }}
+    return names[0] + " " + names[199] + " " + names.length.to_string();
+}}
+fn main(): Void {{
+    inmut counter = Counter();
+    inmut router = HTTPRouter();
+    _ = router.add_middleware((request: HTTPRequest, next: HTTPNext): HTTPResponse => {{
+        if request.target() == "/refused" {{ return HTTPResponse.from_text(403, "refused"); }}
+        return next.proceed(request);
+    }});
+    _ = router.route(HTTPMethod.Get, "/short/:name", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(listed(params.get("name") ?? "none")));
+    _ = router.route(HTTPMethod.Get, "/long", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(add_up(300000).to_string()));
+    _ = router.route(HTTPMethod.Get, "/count", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(counter.next().to_string()));
+    _ = router.route(HTTPMethod.Get, "/total", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(counter.count.to_string()));
+    _ = router.route(HTTPMethod.Get, "/wait", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{ Timer.sleep(20ms); return text("waited"); }});
+    _ = router.route(HTTPMethod.Get, "/broken", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{ inmut none: List<String> = []; return text(none[3]); }});
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            try {{
+                _ = router.serve_forever(listener);
+            }} finally {{
+                stdout.println("cleaned up");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    spawn_listening_fixture(name, port, &source)
+}
+
+/// The status and the body that a connection that stays open answers.
+#[cfg(unix)]
+fn ask_again(stream: &mut std::io::BufReader<std::net::TcpStream>, path: &str) -> (u16, String) {
+    use std::io::{BufRead, Read, Write};
+
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    stream.get_mut().write_all(request.as_bytes()).unwrap();
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    let status = (line.split(' ').nth(1))
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("{path}: {line:?}"));
+    let mut length = 0;
+    loop {
+        line.clear();
+        stream.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).unwrap();
+    (status, String::from_utf8(body).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_http_server_gives_the_same_answers_on_every_thread() {
+    const CLIENTS: usize = 24;
+    const ROUNDS: usize = 60;
+    let port = free_loopback_port();
+    let child = spawn_server_on_many_threads("http_server_many_threads", port);
+    let open = || std::io::BufReader::new(connect_to_fixture(port));
+    let long = ask_again(&mut open(), "/long");
+    assert_eq!(long.0, 200);
+    std::thread::scope(|scope| {
+        for client in 0..CLIENTS {
+            let (open, long) = (&open, &long);
+            scope.spawn(move || {
+                let mut stream = open();
+                for round in 0..ROUNDS {
+                    let name = format!("c{client}r{round}");
+                    assert_eq!(
+                        ask_again(&mut stream, &format!("/short/{name}")),
+                        (200, format!("{name}-0 {name}-199 200"))
+                    );
+                    assert_eq!(ask_again(&mut stream, "/count").0, 200);
+                    assert_eq!(ask_again(&mut stream, "/refused"), (403, "refused".into()));
+                    assert_eq!(ask_again(&mut stream, "/nowhere").0, 404);
+                    if round % 10 == client % 10 {
+                        assert_eq!(&ask_again(&mut stream, "/long"), long);
+                        assert_eq!(ask_again(&mut stream, "/wait"), (200, "waited".into()));
+                        assert_eq!(ask_again(&mut stream, "/broken").0, 500);
+                        // Another spelling of a route that needs the program.
+                        assert_eq!(ask_again(&mut stream, "/%63ount").0, 200);
+                    }
+                }
+            });
+        }
+    });
+    // Two that ran at once would have counted only one.
+    let counted = CLIENTS * (ROUNDS + ROUNDS / 10);
+    assert_eq!(ask_again(&mut open(), "/total"), (200, counted.to_string()));
+    signal_fixture(&child, "INT");
+    assert_eq!(interrupted_stdout(child), "cleaned up\n");
+}
+
 /// What the program printed, once it ended because of a signal.
 #[cfg(unix)]
 fn interrupted_stdout(child: std::process::Child) -> String {

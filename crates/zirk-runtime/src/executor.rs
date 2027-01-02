@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::background::{
@@ -109,7 +109,9 @@ const NETWORK_WAITER_CAPACITY: usize = crate::task::MAX_ACTIVE_TASKS;
 
 #[derive(Default)]
 struct NetworkWaiters {
-    waiting: Vec<(u64, TaskId)>,
+    /// A server has one for each open connection, and looks for one of them at
+    /// every event.
+    waiting: HashSet<(u64, TaskId)>,
     wakeups: Vec<(u64, TaskId)>,
 }
 
@@ -121,13 +123,12 @@ impl NetworkWaiters {
         if self.waiting.len() >= capacity {
             return Err(());
         }
-        self.waiting.push(target);
+        self.waiting.insert(target);
         Ok(())
     }
 
     fn notify(&mut self, target: (u64, TaskId), capacity: usize) {
-        if let Some(index) = self.waiting.iter().position(|waiter| *waiter == target) {
-            self.waiting.swap_remove(index);
+        if self.waiting.remove(&target) {
             debug_assert!(self.wakeups.len() < capacity);
             if self.wakeups.len() < capacity {
                 self.wakeups.push(target);
@@ -136,7 +137,7 @@ impl NetworkWaiters {
     }
 
     fn unregister(&mut self, target: (u64, TaskId)) {
-        self.waiting.retain(|waiter| *waiter != target);
+        self.waiting.remove(&target);
         self.wakeups.retain(|wakeup| *wakeup != target);
     }
 
@@ -145,10 +146,7 @@ impl NetworkWaiters {
     }
 }
 
-static NETWORK_WAITERS: Mutex<NetworkWaiters> = Mutex::new(NetworkWaiters {
-    waiting: Vec::new(),
-    wakeups: Vec::new(),
-});
+static NETWORK_WAITERS: LazyLock<Mutex<NetworkWaiters>> = LazyLock::new(Mutex::default);
 static NETWORK_EVENT_EPOCH: AtomicUsize = AtomicUsize::new(0);
 static EXTERNAL_CANCEL_REQUESTS: Mutex<Vec<(u64, TaskId)>> = Mutex::new(Vec::new());
 
@@ -2143,6 +2141,9 @@ fn drive(terminate_on_deadline: bool) {
         drain_network_task_wakeups();
         drain_timer_signal_wakeups();
         drain_external_cancel_requests();
+        if let Some(work) = BETWEEN_TASKS.get() {
+            work();
+        }
         while Executor::dispatch_pending_background_failure() {}
         let pool_shutdown_started = managed_pool_shutdown.is_some();
         let pool_shutdown_finished = managed_pool_shutdown
@@ -2625,6 +2626,32 @@ where
             .result_consumed = true;
     });
     task
+}
+
+/// What the scheduling loop does between two tasks for a part of the runtime
+/// that only some programs have.
+static BETWEEN_TASKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Calls `work` between two tasks from now on. Only one part uses it.
+pub(crate) fn do_between_tasks(work: fn()) {
+    let _ = BETWEEN_TASKS.set(work);
+}
+
+/// Starts a task that nobody joins from the scheduling loop itself, for another
+/// thread. Gives what [`request_external_cancel`] takes, or nothing when every
+/// task is taken.
+pub(crate) fn start_unjoined<F>(body: F) -> Option<(u64, TaskId)>
+where
+    F: FnOnce() -> usize + Send + 'static,
+{
+    let task = try_spawn(body).ok()?;
+    with_exec(|exec| {
+        exec.registry
+            .get_mut(task)
+            .expect("a task just spawned is registered")
+            .result_consumed = true;
+        Some((exec.id, task))
+    })
 }
 
 /// Attempts task admission and reports capacity exhaustion explicitly.

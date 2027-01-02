@@ -20,6 +20,8 @@ pub struct HttpRoute {
     /// The function as the call gives it. `None` for a middleware, which runs
     /// the rest of the chain and stays on its thread.
     pub handler: Option<Span>,
+    /// The pattern as the call gives it, just before the function.
+    pub pattern: Option<Span>,
     /// Empty when several threads could run it.
     pub obstacles: Vec<RouteObstacle>,
 }
@@ -36,7 +38,10 @@ pub(super) struct RouteSite {
     at: Span,
     label: String,
     handler: Option<Span>,
+    pattern: Option<Span>,
     body: Body,
+    /// What a server runs for each request, around the functions of its routes.
+    is_server: bool,
 }
 
 /// The library functions that keep a function to answer requests with it.
@@ -72,6 +77,14 @@ const PURE_LEAVES: &[&str] = &[
     "std.json.pointer_error_kind_dynamic",
     "std.json.jsonpath_dynamic",
     "std.json.schema_validate_dynamic",
+];
+
+/// The library leaves that only write text at once, whole and in order.
+const WRITING_LEAVES: &[&str] = &[
+    "std.io.stdout.print",
+    "std.io.stdout.println",
+    "std.io.stderr.print",
+    "std.io.stderr.println",
 ];
 
 /// Built-in names whose call only makes a value.
@@ -181,8 +194,14 @@ impl<'a> Walk<'a, '_> {
         if let Some(binding) = self.leaf_of(at) {
             if binding.starts_with("std.http.server.") && binding.contains("serve") {
                 self.flow.serving.insert(self.body);
+                if binding.ends_with("serve_listener") || binding.ends_with("serve_tls_listener") {
+                    self.note_server(call);
+                }
             }
-            if !PURE_LEAVES.contains(&binding.as_str()) && !binding.starts_with("std.json.tape.") {
+            if !PURE_LEAVES.contains(&binding.as_str())
+                && !WRITING_LEAVES.contains(&binding.as_str())
+                && !binding.starts_with("std.json.tape.")
+            {
                 self.hinder(at, leaf_reason(binding));
             }
             return;
@@ -230,6 +249,32 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
+    /// Records what this call of the library gives to the runtime to answer
+    /// every request of a server.
+    fn note_server(&mut self, call: &CallExpr) {
+        let given = (call.args.iter()).find(|argument| {
+            matches!(argument.value, Expr::Lambda(_))
+                || (self.ty(&argument.value)).is_some_and(|ty| matches!(ty.base, Base::Function(_)))
+        });
+        let body = given.and_then(|argument| self.body_of(&argument.value));
+        let id = self.route_id(call.span);
+        self.strict = true;
+        self.flow.routes.push(RouteSite {
+            id,
+            at: call.span,
+            label: "server".to_owned(),
+            handler: None,
+            pattern: None,
+            body,
+            is_server: true,
+        });
+    }
+
+    fn route_id(&mut self, at: Span) -> u32 {
+        let next = self.route_ids.len() as u32;
+        *self.route_ids.entry(at).or_insert(next)
+    }
+
     /// Records the function that this call gives to the library to answer
     /// requests.
     pub(super) fn note_route(&mut self, call: &CallExpr, callees: &[Rc<Callee>]) {
@@ -242,10 +287,15 @@ impl<'a> Walk<'a, '_> {
         }) else {
             return;
         };
-        let handler = callee
-            .params
-            .iter()
-            .position(|param| matches!(param.name.name.as_str(), "handler" | "callback"));
+        let place = |names: &[&str]| {
+            (callee.params.iter()).position(|param| names.contains(&param.name.name.as_str()))
+        };
+        let handler = place(&["handler", "callback"]);
+        // Named arguments may come in another order, so those are not followed.
+        let pattern = place(&["pattern"])
+            .filter(|_| call.args.iter().all(|argument| argument.name.is_none()))
+            .and_then(|pattern| call.args.get(pattern))
+            .map(|argument| argument.value.span());
         let given = call.args.iter().enumerate().find(|(index, argument)| {
             match (&argument.name, handler) {
                 (Some(name), Some(handler)) => name.name == callee.params[handler].name.name,
@@ -265,8 +315,7 @@ impl<'a> Walk<'a, '_> {
             shown.join(" ")
         };
         let body = given.and_then(|(_, argument)| self.body_of(&argument.value));
-        let next = self.route_ids.len() as u32;
-        let id = *self.route_ids.entry(call.span).or_insert(next);
+        let id = self.route_id(call.span);
         // What the function shares is only settled at the fixed point.
         self.strict = true;
         self.flow.routes.push(RouteSite {
@@ -276,17 +325,16 @@ impl<'a> Walk<'a, '_> {
             handler: given
                 .filter(|_| !is_middleware)
                 .map(|(_, argument)| argument.value.span()),
+            pattern,
             body,
+            is_server: false,
         });
     }
 
     /// The bodies that run without a request: those the program reaches, other
-    /// than through a route.
+    /// than through a route, a middleware or a server.
     fn outside_routes(&self, program: Body) -> HashSet<Body> {
-        let routes: HashSet<Body> = (self.flow.routes.iter())
-            .filter(|route| route.handler.is_some())
-            .map(|route| route.body)
-            .collect();
+        let routes: HashSet<Body> = self.flow.routes.iter().map(|route| route.body).collect();
         let mut found: Vec<Body> = vec![program];
         found.extend(self.flow.roots.iter().map(|(_, body, ..)| *body));
         // What a class starts its static fields with runs in no body of its own.
@@ -364,7 +412,13 @@ impl<'a> Walk<'a, '_> {
     /// makes, or one made before it that it can get hold of, by the types, from
     /// what it is given and what it shares. One that another route makes
     /// reaches this one only through a place that both use.
-    fn known_reachable(&self, body: Body, outside: &HashSet<Body>) -> Reachable {
+    /// What a server runs ends where a function of `apart` begins.
+    fn known_reachable(
+        &self,
+        body: Body,
+        outside: &HashSet<Body>,
+        apart: &HashSet<Body>,
+    ) -> Reachable {
         let mut reachable = Reachable {
             bodies: vec![body],
             seen: std::iter::once(body).collect(),
@@ -396,6 +450,10 @@ impl<'a> Walk<'a, '_> {
                     let mut is_known = false;
                     for &number in self.candidates(call.ty, &call.sources).iter() {
                         let escape = &self.escapes[number];
+                        if apart.contains(&escape.body) {
+                            is_known = true;
+                            continue;
+                        }
                         let before =
                             outside.contains(&escape.made_in) && self.can_reach(&reached, escape);
                         if before {
@@ -500,13 +558,26 @@ impl<'a> Walk<'a, '_> {
         std::iter::successors(body, |span| self.flow.parents.get(span).copied().flatten()).map(Some)
     }
 
+    /// The functions of routes that exist only where the program registers them.
+    /// The lowering wraps each one, so it chooses its thread by itself whoever
+    /// calls it.
+    fn apart(&self) -> HashSet<Body> {
+        (self.flow.routes.iter())
+            .filter(|route| route.handler.is_some() && route.body == route.handler)
+            .map(|route| route.body)
+            .collect()
+    }
+
     /// Marks what each route shares. Calls carry the marks to the caller's
     /// values in the next round.
     pub(super) fn mark_routes(&mut self, program: Body) {
         let outside = self.outside_routes(program);
+        let apart = self.apart();
+        let none = HashSet::new();
         let mut marks: HashMap<usize, Bits> = HashMap::new();
         for route in self.flow.routes.iter().filter(|route| route.body.is_some()) {
-            let reachable = self.known_reachable(route.body, &outside);
+            let apart = if route.is_server { &apart } else { &none };
+            let reachable = self.known_reachable(route.body, &outside, apart);
             for (node, _) in self.shared_by_route(route.body, &reachable, &outside) {
                 marks.entry(node).or_default().insert(route.id);
             }
@@ -516,7 +587,8 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
-    pub(super) fn route_answers(&mut self, program: Body) -> Vec<HttpRoute> {
+    /// The routes, and what the servers run for each request around them.
+    pub(super) fn route_answers(&mut self, program: Body) -> (Vec<HttpRoute>, Vec<HttpRoute>) {
         let outside = self.outside_routes(program);
         let during = self.while_serving();
         let mut others: HashMap<usize, Vec<Write>> = HashMap::new();
@@ -548,6 +620,9 @@ impl<'a> Walk<'a, '_> {
             .collect();
         let program_side =
             |walk: &Self, at: Span| (!walk.graph.library.contains(&at.file)).then_some(at);
+        let apart = self.apart();
+        let none = HashSet::new();
+        let mut servers = Vec::new();
         let mut answered = places::Answered::default();
         let mut answers = Vec::new();
         for route in std::mem::take(&mut self.flow.routes) {
@@ -558,7 +633,11 @@ impl<'a> Walk<'a, '_> {
                     reason: "its function is a value the compiler cannot follow".to_owned(),
                 });
             } else {
-                let mut reachable = self.known_reachable(route.body, &outside);
+                let mut reachable = self.known_reachable(
+                    route.body,
+                    &outside,
+                    if route.is_server { &apart } else { &none },
+                );
                 for (at, reason) in std::mem::take(&mut reachable.unknown) {
                     obstacles.push(RouteObstacle {
                         at: program_side(self, at),
@@ -597,15 +676,21 @@ impl<'a> Walk<'a, '_> {
                 (at.is_none(), at, obstacle.reason.clone())
             });
             obstacles.dedup();
+            let answers = if route.is_server {
+                &mut servers
+            } else {
+                &mut answers
+            };
             answers.push(HttpRoute {
                 at: route.at,
                 label: route.label,
                 handler: route.handler,
+                pattern: route.pattern,
                 obstacles,
             });
         }
         answers.sort_by_key(|route| self.checker.places.order(route.at));
-        answers
+        (answers, servers)
     }
 
     /// Every value the route shares and something writes, whoever it is: other

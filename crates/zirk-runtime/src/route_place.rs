@@ -93,23 +93,55 @@ fn now() -> u64 {
 thread_local! {
     /// The next managed call of this thread is a request handed over. Nothing
     /// else of the program runs between the answer and the call.
-    static HANDED_OVER: Cell<bool> = const { Cell::new(false) };
+    static HANDED_OVER: Cell<Option<Elsewhere>> = const { Cell::new(None) };
 }
 
-/// Whether the managed call that starts now is a request handed over.
-pub(crate) fn take_handed_over() -> bool {
-    HANDED_OVER.replace(false)
+/// Where a request handed over runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Elsewhere {
+    Worker,
+    Program,
+}
+
+/// Where the managed call that starts now runs, if it is a request handed over.
+pub(crate) fn take_handed_over() -> Option<Elsewhere> {
+    HANDED_OVER.take()
+}
+
+/// Whether the route of this number usually takes long.
+pub(crate) fn is_long(route: u64) -> bool {
+    (usize::try_from(route).ok())
+        .and_then(|route| FOLLOWED.get(route))
+        .is_some_and(|route| route.is_long.load(Ordering::Relaxed))
+}
+
+/// Where a request to a route that needs the thread of the program runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_route_place_in_program(_route: u64) -> u64 {
+    if !crate::http_here::is_away() {
+        return UNTIMED;
+    }
+    crate::http_here::needs_program();
+    HANDED_OVER.set(Some(Elsewhere::Program));
+    ELSEWHERE
 }
 
 /// Where the next request to `route` runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_route_place(route: u64) -> u64 {
+    let number = route;
     let Some(route) = usize::try_from(route)
         .ok()
         .and_then(|route| FOLLOWED.get(route))
     else {
         return UNTIMED;
     };
+    if crate::http_here::is_away() {
+        if route.is_long.load(Ordering::Relaxed) {
+            crate::http_here::is_long_here(number);
+        }
+        return if route.is_timed() { now() } else { UNTIMED };
+    }
     let processors = crate::network_future::processors();
     if processors < 2 {
         return UNTIMED;
@@ -118,7 +150,7 @@ pub extern "C" fn zirk_rt_route_place(route: u64) -> u64 {
         && crate::executor::in_executor_task()
         && crate::managed_blocking::ROUTE_WORKERS.are_ready()
     {
-        HANDED_OVER.set(true);
+        HANDED_OVER.set(Some(Elsewhere::Worker));
         return ELSEWHERE;
     }
     if route.is_timed() { now() } else { UNTIMED }
