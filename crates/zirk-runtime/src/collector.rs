@@ -691,6 +691,7 @@ pub(crate) fn publish_executor_heap(heap: *mut heap::PublishedHeap) {
     heap::publish(heap);
 }
 pub(crate) fn unpublish_executor_heap() {
+    stw::dismiss_resting(blocks::empty_runs_of);
     heap::unpublish();
 }
 pub(crate) use heap::PublishedHeap;
@@ -1073,6 +1074,9 @@ mod stw {
         Running,
         Parked,
         InNative,
+        /// As `InNative`, of a thread that waits for work with no roots. The
+        /// end of the program removes it, which it learns when it resumes.
+        Resting,
     }
 
     struct Participant {
@@ -1170,6 +1174,10 @@ mod stw {
 
     #[allow(dead_code)] // Kept crate-private until FFI call sites carry the audited contract.
     pub(super) fn enter_native(id: u64) {
+        enter(id, ParticipantState::InNative);
+    }
+
+    fn enter(id: u64, state: ParticipantState) {
         let mut gate = GATE.lock().unwrap();
         loop {
             if REQUESTED.load(Ordering::SeqCst) {
@@ -1177,10 +1185,42 @@ mod stw {
                 ALL_PARKED_CV.notify_all();
                 gate = PARK_CV.wait(gate).unwrap();
             } else {
-                participant_mut(&mut gate, id).state = ParticipantState::InNative;
+                participant_mut(&mut gate, id).state = state;
                 return;
             }
         }
+    }
+
+    /// The mutator stops using the heap for a while, and stays registered.
+    pub(super) fn rest(id: u64) {
+        enter(id, ParticipantState::Resting);
+    }
+
+    /// Whether the mutator may use the heap again. It may not when the program
+    /// whose heap it was ended meanwhile.
+    pub(super) fn resume_from_rest(id: u64) -> bool {
+        let mut gate = GATE.lock().unwrap();
+        while REQUESTED.load(Ordering::SeqCst) {
+            gate = PARK_CV.wait(gate).unwrap();
+        }
+        let Some(participant) = gate.participants.get_mut(&id) else {
+            return false;
+        };
+        assert_eq!(participant.state, ParticipantState::Resting);
+        participant.state = ParticipantState::Running;
+        true
+    }
+
+    /// Removes the mutators that rest, and returns their ids. `retire` runs
+    /// before any of them can resume.
+    pub(super) fn dismiss_resting(retire: impl FnOnce(&[u64])) {
+        let mut gate = GATE.lock().unwrap();
+        let resting: Vec<u64> = gate
+            .participants
+            .extract_if(|_, participant| participant.state == ParticipantState::Resting)
+            .map(|(id, _)| id)
+            .collect();
+        retire(&resting);
     }
 
     #[allow(dead_code)] // Kept crate-private until FFI call sites carry the audited contract.
@@ -1216,8 +1256,12 @@ mod stw {
         !GATE.lock().unwrap().participants.is_empty()
     }
 
+    /// The mutators that are at work, without those that rest.
     pub(super) fn participant_count() -> usize {
-        GATE.lock().unwrap().participants.len()
+        let gate = GATE.lock().unwrap();
+        (gate.participants.values())
+            .filter(|participant| participant.state != ParticipantState::Resting)
+            .count()
     }
 
     pub(super) fn participant_roots() -> Vec<*mut FrameChain> {
@@ -1259,8 +1303,8 @@ mod stw {
     mod tests {
         use super::*;
         use crate::collector::{
-            PublishedHeap, enter_executor_world, free_all, is_live_for_tests,
-            publish_executor_heap, unpublish_executor_heap,
+            MUTATOR_ID, PublishedHeap, RestingMutator, enter_executor_world, free_all,
+            is_live_for_tests, publish_executor_heap, unpublish_executor_heap,
         };
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1288,6 +1332,54 @@ mod stw {
             let gate = GATE.lock().unwrap();
             assert!(gate.participants.is_empty());
             assert!(!REQUESTED.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn a_resting_mutator_lets_collections_go_on_and_keeps_its_place() {
+            let _guard = crate::collector::test_support::test_guard();
+            let _gc_world = crate::executor::lock_gc_world_for_test();
+            let resting = super::super::register_managed_mutator().rest();
+            assert!(has_participants());
+            assert_eq!(participant_count(), 0);
+
+            request_collection();
+            let mut collected = false;
+            coordinate(|| collected = true);
+            assert!(collected);
+
+            let id = MUTATOR_ID.get();
+            let mutator = resting.resume();
+            assert_eq!(Some(mutator.id), id);
+            assert_eq!(participant_count(), 1);
+            drop(mutator.rest());
+            assert!(!has_participants());
+            assert_eq!(MUTATOR_ID.get(), None);
+        }
+
+        #[test]
+        fn a_resting_mutator_joins_again_after_its_program_ends() {
+            let _guard = crate::collector::test_support::test_guard();
+            let _gc_world = crate::executor::lock_gc_world_for_test();
+            let run = |heap: &mut PublishedHeap, rested: Option<RestingMutator>| {
+                publish_executor_heap(heap);
+                let mutator = match rested {
+                    Some(rested) => rested.resume(),
+                    None => super::super::register_managed_mutator(),
+                };
+                let object = crate::collector::allocate(32);
+                assert!(is_live_for_tests(object));
+                let id = mutator.id;
+                let rested = mutator.rest();
+                unpublish_executor_heap();
+                assert!(!has_participants());
+                free_all(heap);
+                (id, rested)
+            };
+            let (first, rested) = run(&mut PublishedHeap::new(), None);
+            let (second, rested) = run(&mut PublishedHeap::new(), Some(rested));
+            assert_ne!(first, second);
+            drop(rested);
+            assert_eq!(MUTATOR_ID.get(), None);
         }
 
         #[test]
@@ -1529,6 +1621,7 @@ pub(crate) fn shutdown_snapshot_for_tests() -> (bool, usize) {
 /// it has stopped using the heap and any in-flight collection has completed.
 pub(crate) struct MutatorRegistration {
     id: u64,
+    exists: bool,
     _world: WorldGuard,
     // Registration is tied to TLS roots and executor-world state; moving the
     // guard to a different OS thread would unregister/clear the wrong chain.
@@ -1544,13 +1637,56 @@ impl MutatorRegistration {
     pub(crate) fn enter_blocking_native(&self) -> BlockingNativeGuard {
         enter_blocking_native(self.id)
     }
+
+    /// Lets collections go on without this thread, which must have no managed
+    /// value, until [`RestingMutator::resume`]. It keeps its place in the heap,
+    /// so the next piece of work does not have to ask for everything again.
+    pub(crate) fn rest(self) -> RestingMutator {
+        BOOTSTRAP_FRAMES.with(|frames| debug_assert!(frames.borrow().iter().next().is_none()));
+        stw::rest(self.id);
+        RestingMutator(Some(self))
+    }
+}
+
+/// A registered thread between two pieces of managed work.
+pub(crate) struct RestingMutator(Option<MutatorRegistration>);
+
+impl RestingMutator {
+    /// The registration again, or a new one if that program has ended.
+    pub(crate) fn resume(mut self) -> MutatorRegistration {
+        let registration = self.0.take().expect("it is taken once");
+        if stw::resume_from_rest(registration.id) {
+            return registration;
+        }
+        registration.forget();
+        register_managed_mutator()
+    }
+}
+
+impl Drop for RestingMutator {
+    fn drop(&mut self) {
+        if let Some(registration) = self.0.take()
+            && !stw::resume_from_rest(registration.id)
+        {
+            registration.forget();
+        }
+    }
+}
+
+impl MutatorRegistration {
+    /// Drops what the thread keeps of a registration that no longer exists.
+    fn forget(mut self) {
+        self.exists = false;
+    }
 }
 
 impl Drop for MutatorRegistration {
     fn drop(&mut self) {
-        // While still registered and running: no collection is under way.
-        blocks::forget_runs();
-        stw::unregister(self.id);
+        if self.exists {
+            // While still registered and running: no collection is under way.
+            blocks::forget_runs();
+            stw::unregister(self.id);
+        }
         MUTATOR_ID.set(None);
         BOOTSTRAP_FRAMES.with(|frames| frames.borrow_mut().clear());
     }
@@ -1598,6 +1734,7 @@ pub(crate) fn register_managed_mutator() -> MutatorRegistration {
     MUTATOR_ID.set(Some(id));
     MutatorRegistration {
         id,
+        exists: true,
         _world: world,
         _thread_bound: std::marker::PhantomData,
     }

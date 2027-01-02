@@ -155,6 +155,8 @@ mod task;
 mod temporal;
 mod temporal_library;
 mod test_channel;
+#[cfg(target_os = "macos")]
+mod thread_cache;
 #[allow(dead_code)]
 mod timer;
 
@@ -236,6 +238,10 @@ pub use string::{
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: thread_cache::ThreadCache = thread_cache::ThreadCache;
 
 /// Initializes the runtime before running `main`.
 ///

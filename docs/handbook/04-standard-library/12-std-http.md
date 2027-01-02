@@ -1943,6 +1943,10 @@ connection that has been quiet for 50 milliseconds gives up its place, and a
 busy one does so after 64 requests, so kept connections do not lock other
 clients out.
 
+On Linux, a server holds no more connections than fit in the memory of its
+container or machine: about 1800 with 128 MB, 4000 with 256 MB, and 8000 with
+512 MB. The next clients wait to be accepted.
+
 ### Server limits
 
 `HTTPServerLimits` bounds the headers, body, multipart parts, and handler time
