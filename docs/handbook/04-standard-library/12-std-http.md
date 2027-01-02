@@ -130,11 +130,11 @@ behavior belong in packages built on this module.
 > else. These methods, and those that take an `HTTPServerControl`, keep an
 > HTTP/1.1 connection open for further requests; see
 > [Kept connections](#kept-connections). The finite methods answer one request
-> per connection. Without `HTTPServerOptions`, at most 1024
-> connections are open, up to 1024 handlers are in progress at once, a peer has 10 seconds to send
+> per connection. Without `HTTPServerOptions`, at most 8000
+> connections are open, up to 8000 handlers are in progress at once, a peer has 10 seconds to send
 > its request headers, and a shutdown drains for 30 seconds. The `forever`
 > methods take `options:` to change this, except `max_requests`, which does not
-> apply to them. `max_connections` and `max_handler_tasks` go up to 1024; HTTP/3
+> apply to them. `max_connections` and `max_handler_tasks` go up to 8000; HTTP/3
 > takes up to 256 connections. Handlers may
 > interleave wherever they suspend, including when they share captured mutable
 > state; set `max_handler_tasks: 1` to run one handler at a time.
@@ -1144,7 +1144,7 @@ to answer, without configuration. A request goes to another thread when all of
 this holds:
 
 - The compiler proved that the function of its route depends on nothing that
-  another request changes, and needs no console, file, connection, task, or lock.
+  another request changes, and needs no file, connection, task, or lock.
   `zirk info FILE --routes` tells which routes these are and what keeps each of
   the others on the thread of the program.
 - The function usually takes 50 microseconds or more. The server measures each
@@ -1155,6 +1155,14 @@ this holds:
 
 Every other request is answered on the thread of the program, where a short one
 is faster. Answers, errors, and time limits are the same in both places.
+
+When also what runs around the routes depends on nothing that a request changes,
+which the first line of `zirk info FILE --routes` tells, the server answers the
+whole request away from the program: the middleware, the search of the route, and
+the short functions run on the thread that received the request. This holds for
+HTTP/1.1 without TLS, on a machine with two processors or more. Lines printed to
+the console by several requests may then come in any order, and each line stays
+whole. A route that needs the program still runs there, one request at a time.
 
 The compiler tells apart the fields of an object, and the objects that a request
 makes from the ones that it shares. A route may keep its application in a scope
@@ -1192,8 +1200,8 @@ program makes before serving, or that the route makes itself.
 
 `max_handler_tasks` counts the handlers on other threads too, so set
 it to 1 to run one handler at a time, or to at least the number of processors to
-use them all. Middleware always runs on the thread of the program. In a server
-that runs in a browser, so do all handlers.
+use them all. In a server that runs in a browser, every handler runs on the
+thread of the program.
 
 ### Ending a server
 

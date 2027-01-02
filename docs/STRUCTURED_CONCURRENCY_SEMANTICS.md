@@ -41,7 +41,7 @@ valid only in a `concurrent` block or in `main`'s implicit root scope. Their
 result is `Job<T>`; `job.wait()` consumes the handle and returns `T`,
 `job.cancel()` requests cancellation, and `job.done` reports terminal state.
 An unconsumed job is diagnosed unless explicitly discharged with `_ = job`.
-Each executor admits at most 4,096 nonterminal tasks. A rejected `spawn`
+Each executor admits at most 24,576 nonterminal tasks. A rejected `spawn`
 raises `TaskCapacityError`; completed outcomes do not consume active-task
 capacity while they remain joinable.
 
@@ -51,7 +51,7 @@ capacity while they remain joinable.
 point. `Timer.after(Duration, callback)` runs the callback once after the
 deadline. `Timer.every(Duration, callback)` re-arms after each callback until
 cancelled. Negative durations are controlled runtime errors before a wait is
-armed. Each executor admits at most 4,096 active timer registrations. A
+armed. Each executor admits at most 24,576 active timer registrations. A
 rejected wait or timer registration raises `TimerCapacityError`. `after` and
 `every` reserve both task and timer capacity before publishing the callback;
 their timer reservation remains available across periodic waits and is released

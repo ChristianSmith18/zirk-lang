@@ -16,7 +16,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::time::{Duration as StdDuration, Instant};
 
 /// Maximum number of active timers per executor.
-pub const MAX_ACTIVE_TIMERS: usize = 4096;
+pub const MAX_ACTIVE_TIMERS: usize = crate::task::MAX_ACTIVE_TASKS;
 
 /// Identifies one armed timer. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

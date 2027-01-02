@@ -14,6 +14,9 @@ pub(crate) struct Driver {
     /// Runs them on this thread for the first time at most, looking at signals
     /// every second one. Returns `false` at once if someone else has to.
     pub run_while_idle: fn(Duration, Duration) -> bool,
+    /// Runs them on this thread without waiting, while the program has more to
+    /// run.
+    pub run_between_tasks: fn(),
     /// Ends what the program stopped, before the process does.
     pub settle: fn(),
 }

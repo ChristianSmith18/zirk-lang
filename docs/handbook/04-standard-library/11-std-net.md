@@ -407,7 +407,7 @@ takes named arguments that default to "unchanged" and returns
 | Timeouts | More than zero, at most 24 hours. | `InvalidTimeout` |
 | `keepalive` | At least one second, at most 24 hours. It is the idle time and the probe interval. | `InvalidKeepalive` |
 | Buffers | 1 byte to 16 MiB; the host may round them. | `InvalidBufferSize` |
-| `backlog` | 1 to 65535; the host may lower it. | `InvalidBacklog` |
+| `backlog` | 1 to 65535; the host may lower it. Without it, 4096 in Linux and macOS, and 1024 in Windows. | `InvalidBacklog` |
 | `multicast_hops` | 1 to 255; 1, the local network, by default. | `InvalidHopLimit` |
 
 ```zirk

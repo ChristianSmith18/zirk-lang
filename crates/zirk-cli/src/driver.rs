@@ -352,6 +352,11 @@ fn finish(
         ..
     } = program;
     checked.share_independent_routes();
+    // `zirk watch` replaces the functions that answer, from the thread of the
+    // program.
+    if product != Product::Objects {
+        checked.share_independent_servers();
+    }
 
     let c_error = |cause: String| {
         Diagnostic::error(codes::C_LIBRARY, "could not use a C library of the program")
