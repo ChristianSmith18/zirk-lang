@@ -687,6 +687,15 @@ pub(crate) fn build_portable_ir_exports(
             "class" | "abstract class" => {
                 add_class_exports(declaration, "", &mut add)?;
             }
+            // A class that does not write one of them uses the one of the trait.
+            "trait" if declaration.type_parameters.is_empty() => {
+                for method in (declaration.members.iter())
+                    .filter(|it| it.has_default && it.type_parameters.is_empty())
+                {
+                    let symbol = zirk_ir::contract_method_symbol(&declaration.name, &method.name);
+                    add(symbol.clone(), symbol)?;
+                }
+            }
             _ => {}
         }
     }
@@ -2135,38 +2144,78 @@ pub(crate) fn portable_ir_function_name(package: &str, function: &str) -> String
     format!("_zpkg_{package}${function}")
 }
 
+/// Gives the functions of a module, as JSON, the names in `symbols`, wherever
+/// its code or its tables name one. Any other text can be the same as the name
+/// of a function without being one: a field, a property or a method that a
+/// contract asks for, a local variable, a literal.
 #[cfg(feature = "backend")]
 pub(crate) fn rewrite_ir_symbol_values(
-    value: &mut serde_json::Value,
+    module: &mut serde_json::Value,
     symbols: &BTreeMap<String, String>,
 ) {
-    match value {
-        serde_json::Value::String(text) => {
-            if let Some(replacement) = symbols.get(text) {
-                *text = replacement.clone();
+    use serde_json::Value;
+
+    fn rename(name: &mut Value, symbols: &BTreeMap<String, String>) {
+        match name {
+            Value::String(text) => {
+                if let Some(replacement) = symbols.get(text) {
+                    *text = replacement.clone();
+                }
             }
+            Value::Array(names) => names.iter_mut().for_each(|it| rename(it, symbols)),
+            _ => {}
         }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                rewrite_ir_symbol_values(value, symbols);
+    }
+    // A call has its `callee`, and what runs a closure its `target`.
+    fn rename_called(code: &mut Value, symbols: &BTreeMap<String, String>) {
+        match code {
+            Value::Array(values) => {
+                (values.iter_mut()).for_each(|value| rename_called(value, symbols));
             }
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if value.is_string() && matches!(key.as_str(), "callee" | "target") {
+                        rename(value, symbols);
+                    } else {
+                        rename_called(value, symbols);
+                    }
+                }
+            }
+            _ => {}
         }
-        serde_json::Value::Object(fields) => {
-            for (key, value) in fields {
-                // A `binding` names a host operation, which keeps its name even
-                // when a library function shares it. So do the fields of a type
-                // and the methods that a contract asks for.
-                let is_contracts = key == "contracts"
-                    && (value.as_array())
-                        .is_some_and(|all| all.iter().all(|it| it.get("contract").is_none()));
-                if !matches!(key.as_str(), "strings" | "externs" | "binding" | "fields")
-                    && !is_contracts
-                {
-                    rewrite_ir_symbol_values(value, symbols);
+    }
+    fn each<'a>(of: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+        (of.get_mut(key).and_then(Value::as_array_mut))
+            .into_iter()
+            .flatten()
+    }
+
+    for function in each(module, "functions") {
+        if let Some(name) = function.get_mut("name") {
+            rename(name, symbols);
+        }
+        if let Some(blocks) = function.get_mut("blocks") {
+            rename_called(blocks, symbols);
+        }
+    }
+    for object in each(module, "objects") {
+        if let Some(methods) = object.get_mut("methods") {
+            rename(methods, symbols);
+        }
+        for tables in ["contracts", "abstracts"] {
+            for table in each(object, tables) {
+                for names in ["methods", "specializations"] {
+                    if let Some(names) = table.get_mut(names) {
+                        rename(names, symbols);
+                    }
                 }
             }
         }
-        _ => {}
+    }
+    for global in each(module, "project_globals") {
+        if let Some(function) = global.get_mut("default_function") {
+            rename(function, symbols);
+        }
     }
 }
 
@@ -3946,8 +3995,9 @@ fn collect_package_documentation(
     Ok(())
 }
 
-/// Leaves out the types that no shared declaration leads to. A program never
-/// holds one, or only as a shared type that it extends or implements.
+/// Leaves out the types that no shared declaration leads to. One that extends a
+/// type that stays does stay: a program can hold it as that type, and has to
+/// know which methods it replaces.
 fn leave_out_unreachable(
     declarations: &mut Vec<TypedApiDeclaration>,
     program: &zirk_ast::Program,
@@ -4005,11 +4055,29 @@ fn leave_out_unreachable(
         .map(|it| it.name.as_str())
         .collect::<Vec<_>>();
     let mut reached = std::collections::BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if let Some((name, values)) = by_name.get_key_value(name)
-            && reached.insert(name.clone())
-        {
-            values.iter().for_each(|value| words(value, &mut pending));
+    loop {
+        while let Some(name) = pending.pop() {
+            if let Some((name, values)) = by_name.get_key_value(name)
+                && reached.insert(name.clone())
+            {
+                values.iter().for_each(|value| words(value, &mut pending));
+            }
+        }
+        // What another package declares can always be held by the program.
+        let extends_reached = |it: &TypedApiDeclaration| {
+            let base = it.extends.as_deref().unwrap_or_default();
+            base.split(|it: char| it != '_' && !it.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .any(|word| reached.contains(word) || !by_name.contains_key(word))
+        };
+        pending.extend(
+            (declarations.iter())
+                .filter(|it| !reached.contains(&it.name))
+                .filter(|it| it.with_nested().into_iter().any(extends_reached))
+                .map(|it| it.name.as_str()),
+        );
+        if pending.is_empty() {
+            break;
         }
     }
     declarations.retain(|it| it.visibility == "public" || reached.contains(&it.name));
@@ -4606,7 +4674,7 @@ fn api_contract(
             ),
             mutability: None,
             is_static: method.is_static,
-            has_default: false,
+            has_default: method.body.is_some(),
             default_value: None,
             is_abstract: false,
             is_override: false,

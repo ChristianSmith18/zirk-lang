@@ -10410,7 +10410,10 @@ impl<'a> Checker<'a> {
             ))
             || (what == "contract" && used.name == "Resource")
             || (what == "contract"
-                && matches!(used.name.as_str(), "Iterable" | "Iterator" | "Generator"))
+                && matches!(
+                    used.name.as_str(),
+                    "Iterable" | "Iterator" | "Generator" | "Clone" | "TransferableResource"
+                ))
             || (what == "enum" && used.name == "Iteration")
         {
             return;

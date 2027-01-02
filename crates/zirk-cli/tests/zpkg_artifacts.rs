@@ -236,7 +236,8 @@ fn decorated_zpkg_is_created_verified_locked_imported_and_run_natively() {
             && export.ir_symbol == "_zpkg_acme_models$MultiCtor$construct$1"
             && export.abi_fingerprint.starts_with("sha256:")
     }));
-    assert_eq!(portable_ir.generic_templates.len(), 3);
+    // `echo`, `User.echo`, and both constructors of `Box`.
+    assert_eq!(portable_ir.generic_templates.len(), 4);
     assert!(
         portable_ir
             .generic_templates
@@ -373,7 +374,7 @@ fn decorated_zpkg_is_created_verified_locked_imported_and_run_natively() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|member| member["kind"] == "constructor")
+        .find(|member| member["kind"] == "constructor" && member["visibility"] == "public")
         .expect("public constructor is present");
     assert_eq!(multi_ctor["parameters"][0]["default_value"], "\"default\"");
     let provenance: zirk_cli::zpkg::PortableProvenance =

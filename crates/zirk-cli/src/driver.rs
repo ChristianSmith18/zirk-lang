@@ -1659,6 +1659,7 @@ pub(crate) fn wire_portable_package_imports(
         let Some(link_symbol) = rewrite.get(&function.name) else {
             continue;
         };
+        crate::package_shapes::same_signature(module, function, packages, link_symbol)?;
         let parameters = function
             .params
             .iter()

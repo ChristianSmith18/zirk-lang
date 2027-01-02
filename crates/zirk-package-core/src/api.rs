@@ -548,13 +548,18 @@ fn render_api_declaration(
                         let return_type =
                             api_type_syntax(member.returns.as_deref().unwrap_or("Void"));
                         out.push_str(&format!(
-                            "    {}{}{}({}): {}{};\n",
+                            "    {}{}{}({}): {}{}{}\n",
                             api_visibility(&member.visibility),
                             member.name,
                             api_generic_suffix(&member.type_parameters),
                             render_api_parameters(&member.parameters, is_hidden)?,
                             return_type,
                             api_throws_suffix(&member.throws),
+                            if member.has_default {
+                                format!(" {}", api_stub_body(&return_type))
+                            } else {
+                                ";".into()
+                            },
                         ));
                     }
                     _ => {}

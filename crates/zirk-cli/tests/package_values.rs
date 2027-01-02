@@ -461,13 +461,20 @@ share class Middle extends Base {
     #override
     kind(): String { return "middle {this.note.text} {this.width}"; }
 }
+class Secret extends Base {
+    private zip: Int32 = 1;
+    construct() { super(); }
+    #override
+    kind(): String { return "secret {this.zip}"; }
+}
+share fn secret(): Base { return Secret(); }
 share fn filled(): Box<String> { inmut box = Box<String>(); box.put("m"); return box; }
 "#;
 
 const FAMILY_USER: &str = r#"import { stdout } from std.io;
 import { JSON, JsonConversionError } from std.json;
 import { Box, Animal, Dog, describe, Base, show, Outer } from acme.family;
-import { Middle, filled } from acme.middle;
+import { Middle, filled, secret } from acme.middle;
 class Note { a: Int32 = 1; }
 class Cat implements Animal { zname(): String { return "cat"; } age(): Int32 { return 5; } }
 class Last extends Middle {
@@ -483,6 +490,7 @@ stdout.println("{describe(Dog())} {describe(Cat())} {Dog().zname()}");
 stdout.println(show(Base())); stdout.println(show(Middle())); stdout.println(show(Last()));
 stdout.println("{Middle().width} {Last().top} {Note().a}");
 inmut outer = Outer(); stdout.println("{outer.sum()}");
+inmut held = secret(); stdout.println("{held.kind()} {held.show()} {held.top}");
 try { stdout.println(JSON.stringify(Base())); } catch JsonConversionError(error) { stdout.println("json failed"); }
 "#;
 
@@ -494,6 +502,7 @@ h 12 top middle mid note 6
 h 112 top last 112
 6 top 1
 9
+secret 1 h 2 top secret 1 top
 {\"top\":\"top\"}
 ";
 
@@ -503,5 +512,116 @@ fn packages_share_and_extend_the_classes_of_others() {
     assert_eq!(
         run_with_packages("family", &libraries, FAMILY_USER),
         [FAMILY_EXPECTED, FAMILY_EXPECTED]
+    );
+}
+
+/// What a class can keep for itself: functions, objects, literals, other
+/// classes that copy themselves or use a method of a trait, and generic enums.
+/// `name` is a field and a function.
+const KINDS: &str = r#"package acme.values;
+trait Labelled {
+    label(): String;
+    shout(): String { return "{this.label()}!"; }
+}
+share trait Counted {
+    count(): Int32;
+    twice(): Int32 { return this.count() * 2; }
+}
+type Point = { x: Int32, y: Int32 };
+class Part implements Clone, Labelled {
+    private zip: Int32 = 1;
+    text: String = "part";
+    construct() { }
+    label(): String { return this.text; }
+}
+share enum Slot<T> { Full(value: T, size: Int32), Empty }
+share class Kinds implements Counted {
+    private change: Fn(Int32) => Int32 = (n) => n + 1;
+    private point: Point = { x: 2, y: 3 };
+    private word: "a" | "b" = "b";
+    private part: Part = Part();
+    private pair: Tuple<Int32, String> = (6, "pair");
+    private slot: Slot<Int32> = Slot.Full(4, 1);
+    name: String = "kinds";
+    label: Slot<String> = Slot.Full("one", 1);
+    construct() { }
+    count(): Int32 { inmut change = this.change; return change(this.point.x + this.point.y); }
+    show(): String { return "{this.word} {this.part.shout()} {this.part.clone().text} {number(this.slot)} {this.pair[0]} {this.name}"; }
+}
+class Four implements Counted { private zip: String = "z"; private four: Int32 = 4; count(): Int32 { return this.four; } }
+share fn four(): Counted { return Four(); }
+share fn name(): String { return "function"; }
+share fn number(slot: Slot<Int32>): Int32 {
+    return match slot { Slot.Full(value, size) => value, Slot.Empty => 0 };
+}
+share fn text(slot: Slot<String>): String {
+    return match slot { Slot.Full(value, size) => value, Slot.Empty => "-" };
+}
+share fn pair(number: Int32): Tuple<String, Int32> { return ("two", number); }
+share fn full(value: Int32): Slot<Int32> { return Slot.Full(value, 1); }
+"#;
+
+const KINDS_USER: &str = r#"import { stdout } from std.io;
+import { Counted, Kinds, Slot, name, number, text, full, four, pair } from acme.values;
+class Three implements Counted { count(): Int32 { return 3; } }
+inmut other: Slot<Boolean> = Slot.Full(true, 1);
+inmut first: Tuple<Boolean, Boolean> = (true, false);
+inmut kinds = Kinds();
+stdout.println("{kinds.count()} {kinds.twice()} {kinds.show()}");
+stdout.println("{kinds.name} {name()} {text(kinds.label)}");
+stdout.println("{number(full(7))} {number(Slot.Full(8, 1))} {number(Slot.Empty)} {text(Slot.Full("t", 1))}");
+stdout.println("{Three().twice()} {four().count()} {four().twice()} {pair(3)[0]} {pair(3)[1]} {first[0]}");
+"#;
+
+const KINDS_EXPECTED: &str = "6 12 b part! part 4 6 kinds
+kinds function one
+7 8 0 t
+6 4 8 two 3 true
+";
+
+#[test]
+fn a_class_keeps_any_kind_of_field_for_itself() {
+    assert_eq!(
+        run_with_package("kinds", KINDS, KINDS_USER),
+        [KINDS_EXPECTED, KINDS_EXPECTED]
+    );
+}
+
+/// Functions with the name of a field, of what a contract asks for, of a local
+/// variable, and of a literal.
+const NAMES: &str = r#"package acme.values;
+share contract Long { mut length_of: Int32; }
+share contract Loud { shout(): String; }
+share fn length_of(): Int32 { return 5; }
+share fn shout(): String { return "function"; }
+share fn open(): String { return "open"; }
+class Dog implements Loud { shout(): String { return "dog"; } }
+share fn property(): Int32 {
+    inmut open: Object = { length_of: 6 };
+    inmut it: Long = open;
+    return it.length_of;
+}
+share fn method(): String {
+    inmut open: Object = Dog();
+    inmut it: Loud = open;
+    return it.shout();
+}
+share fn literal(): String { return "length_of shout"; }
+share fn calls(): String { return "{length_of()} {shout()} {open()}"; }
+"#;
+
+const NAMES_USER: &str = r#"import { stdout } from std.io;
+import { property, method, literal, calls, length_of, shout } from acme.values;
+stdout.println("{property()} {method()} {literal()} {calls()}");
+stdout.println("{length_of()} {shout()}");
+"#;
+
+const NAMES_EXPECTED: &str = "6 dog length_of shout 5 function open\n5 function\n";
+
+#[test]
+fn a_function_can_have_the_name_of_something_else() {
+    assert_eq!(
+        run_with_package("names", NAMES, NAMES_USER),
+        [NAMES_EXPECTED, NAMES_EXPECTED]
     );
 }
