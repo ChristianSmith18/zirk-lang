@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::permission_grant::private_origin;
+
 const GLOBALLY_REACHABLE_SPECIAL_V6_PREFIXES: [(Ipv6Addr, u32); 7] = [
     (Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1), 128),
     (Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2), 128),
@@ -24,6 +26,14 @@ pub enum NetworkPolicyError {
     InvalidEndpoint,
     PermissionDenied,
     AddressNotAllowed,
+}
+
+/// Whether `resource` is an origin, or one with a name for a private network.
+pub fn is_connect_resource(resource: &str) -> bool {
+    match private_origin(resource) {
+        Some(origin) => NetworkOrigin::parse(origin).is_ok_and(|origin| origin.has_host_name()),
+        None => NetworkOrigin::parse(resource).is_ok(),
+    }
 }
 
 /// A canonical protocol/host/port authority used by `std.net` permissions.
@@ -133,6 +143,12 @@ impl NetworkOrigin {
         self.interface.as_deref()
     }
 
+    /// Whether connecting takes finding the address of a name.
+    fn has_host_name(&self) -> bool {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        self.scheme != "dns" && host.parse::<IpAddr>().is_err()
+    }
+
     pub fn scheme(&self) -> &str {
         &self.scheme
     }
@@ -217,6 +233,8 @@ pub fn normalize_tcp_origin(host: &str, port: u16) -> Result<String, NetworkPoli
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveNetworkGrant {
     connect_origins: BTreeSet<String>,
+    /// The ones whose name may lead to a private network.
+    private_origins: BTreeSet<String>,
     listen_addresses: BTreeSet<SocketAddr>,
     udp_destinations: BTreeSet<SocketAddr>,
     udp_listen_addresses: BTreeSet<SocketAddr>,
@@ -324,11 +342,18 @@ impl EffectiveNetworkGrant {
         local_listen_endpoints: impl IntoIterator<Item = String>,
         inspect_interfaces: bool,
     ) -> Result<Self, NetworkPolicyError> {
+        let mut private_origins = BTreeSet::new();
         let connect_origins = connect_origins
             .into_iter()
-            .map(|origin| {
-                NetworkOrigin::parse(&origin)?;
-                Ok(origin)
+            .map(|resource| {
+                if !is_connect_resource(&resource) {
+                    return Err(NetworkPolicyError::InvalidOrigin);
+                }
+                let Some(origin) = private_origin(&resource) else {
+                    return Ok(resource);
+                };
+                private_origins.insert(origin.to_owned());
+                Ok(origin.to_owned())
             })
             .collect::<Result<_, _>>()?;
         let listen_addresses = listen_addresses
@@ -418,6 +443,7 @@ impl EffectiveNetworkGrant {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             connect_origins,
+            private_origins,
             listen_addresses,
             udp_destinations,
             udp_listen_addresses,
@@ -433,7 +459,8 @@ impl EffectiveNetworkGrant {
 
     /// Rechecks origin and every resolved candidate immediately before a
     /// connect attempt. Hostnames may resolve only to globally routable
-    /// addresses; an explicitly granted IP-literal origin may target that
+    /// addresses, and to a private network when the approval says so; an
+    /// explicitly granted IP-literal origin may target that
     /// exact IP, including loopback for controlled local services.
     pub fn authorize_connect(
         &self,
@@ -480,10 +507,23 @@ impl EffectiveNetworkGrant {
             if candidate.ip() != literal {
                 return Err(NetworkPolicyError::AddressNotAllowed);
             }
-        } else if !is_public_address(candidate.ip()) {
+        } else if !is_public_address(candidate.ip())
+            && !(is_private_network_address(candidate.ip())
+                && self.private_origins.contains(origin))
+        {
             return Err(NetworkPolicyError::AddressNotAllowed);
         }
         Ok(())
+    }
+
+    /// Whether `origin` is approved, but not for the private network that its
+    /// name leads to.
+    pub fn lacks_private_network(&self, origin: &str, candidate: SocketAddr) -> bool {
+        self.connect_origins.contains(origin)
+            && !self.private_origins.contains(origin)
+            && NetworkOrigin::parse(origin).is_ok_and(|origin| origin.has_host_name())
+            && is_private_network_address(candidate.ip())
+            && !is_cloud_credentials_address(candidate.ip())
     }
 
     /// Checks origin authority before the host performs DNS resolution.
@@ -642,6 +682,20 @@ fn is_cloud_credentials_address(address: IpAddr) -> bool {
 fn translated_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let value = u128::from(ip);
     (value >> 32 == 0x0064_ff9b << 64).then_some(Ipv4Addr::from(value as u32))
+}
+
+/// An address of this computer or of a network that somebody manages: the ones
+/// of a home, a company, a cloud or the containers of a computer.
+fn is_private_network_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || in_v4_prefix(ip, [100, 64, 0, 0], 10)
+        }
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(ip) => is_private_network_address(IpAddr::V4(ip)),
+            None => ip.is_loopback() || ip.is_unique_local(),
+        },
+    }
 }
 
 pub fn is_public_address(address: IpAddr) -> bool {
@@ -910,6 +964,75 @@ mod tests {
             grant.authorize_connect(origin, "169.254.169.253:80".parse().unwrap()),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_name_leads_to_a_private_network_only_when_its_approval_says_so() {
+        let origin = "tcp://db:5432";
+        let plain = EffectiveNetworkGrant::from_verified_scopes([origin.into()], []).unwrap();
+        let resource = format!("private {origin}");
+        let private = EffectiveNetworkGrant::from_verified_scopes([resource], []).unwrap();
+        let check = |grant: &EffectiveNetworkGrant, origin: &str, address: &str| {
+            grant.authorize_connect(origin, address.parse().unwrap())
+        };
+        for address in [
+            "127.0.0.1:5432",
+            "10.1.2.3:5432",
+            "172.17.0.2:5432",
+            "192.168.1.9:5432",
+            "100.64.0.7:5432",
+            "[::1]:5432",
+            "[fd12::1]:5432",
+            "[::ffff:10.1.2.3]:5432",
+        ] {
+            assert_eq!(check(&private, origin, address), Ok(()), "{address}");
+            let denied = Err(NetworkPolicyError::AddressNotAllowed);
+            assert_eq!(check(&plain, origin, address), denied, "{address}");
+            let address = address.parse().unwrap();
+            assert!(plain.lacks_private_network(origin, address));
+            assert!(!private.lacks_private_network(origin, address));
+        }
+        assert_eq!(check(&private, origin, "8.8.8.8:5432"), Ok(()));
+        for address in [
+            // Another port, the credentials of a cloud, and what is not a
+            // private network.
+            "10.1.2.3:5433",
+            "169.254.169.254:5432",
+            "100.100.100.200:5432",
+            "[fd00:ec2::254]:5432",
+            "[::ffff:169.254.169.254]:5432",
+            "169.254.1.1:5432",
+            "0.0.0.0:5432",
+            "192.0.2.1:5432",
+            "224.0.0.1:5432",
+            "[fe80::1]:5432",
+            "[::]:5432",
+        ] {
+            assert!(check(&private, origin, address).is_err(), "{address}");
+        }
+        // Another name of the same network, and another port of this one.
+        for other in ["tcp://cache:5432", "tcp://db:5433", "http://db:5432"] {
+            assert_eq!(
+                check(&private, other, "10.1.2.3:5432"),
+                Err(NetworkPolicyError::PermissionDenied)
+            );
+        }
+
+        for resource in [
+            "private tcp://10.0.0.1:5432",
+            "private tcp://[::1]:5432",
+            "private dns://db",
+            "private  tcp://db:5432",
+            "private private tcp://db:5432",
+            "private db:5432",
+            "private ",
+        ] {
+            assert!(!is_connect_resource(resource), "{resource}");
+            assert!(
+                EffectiveNetworkGrant::from_verified_scopes([resource.into()], []).is_err(),
+                "{resource}"
+            );
+        }
     }
 
     #[test]

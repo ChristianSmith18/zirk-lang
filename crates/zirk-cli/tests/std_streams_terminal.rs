@@ -1654,6 +1654,68 @@ fn a_named_folder_is_asked_for_once_with_everything_in_it() {
     assert!(!home.join("1.png").exists());
 }
 
+/// A name that leads to this computer or to a private network is refused, unless
+/// the manifest names it that way and the person accepts.
+#[test]
+fn a_name_in_a_private_network_is_asked_for_as_such() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_private_name");
+    let _ = std::fs::remove_dir_all(&base);
+    let (root, home) = (base.join("app"), base.join("home"));
+    for folder in [&root.join("src"), &home] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    // The system completes the connections, without anybody accepting them.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("tcp://localhost:{}", listener.local_addr().unwrap().port());
+    let source = format!(
+        "import {{ TCPStream }} from std.net;\nimport {{ stdout }} from std.io;\n\
+         fn main(): Void {{\n    match TCPStream.connect(\"{origin}\") {{\n        \
+         Ok(_) => stdout.println(\"connected\");\n        \
+         Error(_) => stdout.println(\"refused\");\n    }}\n}}\nmain();\n"
+    );
+    std::fs::write(root.join("src/main.zrk"), source).unwrap();
+    let names = |resource: &str| {
+        let text = format!(
+            "project {{ name: \"names\"; version: \"0.1.0\"; type: application; }}\n\
+             requires {{ network.connect: \"{resource}\"; }}\n"
+        );
+        std::fs::write(root.join(".zkinit"), text).unwrap();
+    };
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+        command
+            .args(arguments)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env_remove("ZIRK_ALLOW_ALL");
+        command
+    };
+    let private = format!("private {origin}");
+    let said = format!("network.connect: {origin}, also in a private network or in this computer");
+
+    names(&origin);
+    let (text, _) = answered(run(&["run", "."]), &[b"y\n"], "refused");
+    assert!(!text.contains("private network or in"), "{text}");
+    assert!(
+        text.contains(&format!("network.connect: \"{private}\";")),
+        "{text}"
+    );
+    let (text, _) = unattended(run(&["run", ".", "--allow-all"]));
+    assert!(text.contains("refused"), "{text}");
+
+    names(&private);
+    let (text, _) = unattended(run(&["run", "."]));
+    assert!(text.contains("refused"), "{text}");
+    let (text, _) = unattended(run(&["run", ".", "--allow-all"]));
+    assert!(text.contains("connected"), "{text}");
+    let (text, _) = answered(run(&["run", "."]), &[b"n\n"], "refused");
+    assert!(text.contains(&said), "{text}");
+    let (text, _) = answered(run(&["run", "."]), &[b"y\n"], "connected");
+    assert!(text.contains(&said), "{text}");
+    let (text, _) = unattended(run(&["run", "."]));
+    assert!(text.contains("connected"), "{text}");
+}
+
 /// A package without its source leaves the list of permissions in the program.
 #[test]
 fn a_program_with_a_compiled_package_can_be_approved() {

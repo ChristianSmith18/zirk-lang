@@ -107,6 +107,16 @@ pub enum FilesystemScopeExtent {
     Descendants,
 }
 
+/// How a manifest writes an origin whose name may lead to a private network,
+/// before the origin. No origin has a space, so no connection asks for it.
+pub const PRIVATE_PREFIX: &str = "private ";
+
+/// The origin of a resource that a manifest names for a private network too,
+/// such as `tcp://db:5432` for `private tcp://db:5432`.
+pub fn private_origin(resource: &str) -> Option<&str> {
+    resource.strip_prefix(PRIVATE_PREFIX)
+}
+
 /// The operation of the scope of a folder that a manifest names with everything
 /// in it. No program can ask for an operation with this name.
 pub const FOLDER_OPERATION: &str = "*";
@@ -527,7 +537,9 @@ pub const NATIVE_RESOURCE: &str = "native functions";
 /// `resource` is written that way.
 #[cfg(feature = "native-http")]
 pub fn resource_problem(capability: &str, resource: &str) -> Option<&'static str> {
-    use crate::network_policy::{NetworkOrigin, parse_multicast_resource, validate_local_endpoint};
+    use crate::network_policy::{
+        is_connect_resource, parse_multicast_resource, validate_local_endpoint,
+    };
     let socket = |text: &str| {
         text.parse::<std::net::SocketAddr>()
             .ok()
@@ -535,8 +547,8 @@ pub fn resource_problem(capability: &str, resource: &str) -> Option<&'static str
     };
     let (right, form) = match capability {
         "network.connect" => (
-            NetworkOrigin::parse(resource).is_ok(),
-            "an origin such as `https://example.com:443`",
+            is_connect_resource(resource),
+            "an origin such as `https://example.com:443`, or `private tcp://db:5432` for a name in a private network",
         ),
         "network.listen" | "network.udp.listen" => (
             socket(resource).is_some(),

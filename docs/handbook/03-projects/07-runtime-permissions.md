@@ -34,6 +34,8 @@ when the program uses it, and so is any resource that is not named.
 Each resource has the same form as in the question: a variable name, an address
 with its port, an origin such as `https://example.com:443`. There are no
 patterns, except for a folder with everything in it, as the next section shows.
+A name that leads to a private network, such as the one of a database, takes
+`private` before its origin: `"private tcp://db:5432"`.
 A file path can be relative to the project; in a compiled program that
 you start directly, it is relative to the current directory. A capability is
 written either with resources or without one. `process.execute` and
