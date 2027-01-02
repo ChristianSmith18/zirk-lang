@@ -137,5 +137,5 @@
 
 ## 19. Thousands of connections
 
-- [ ] 19.1 Keep 8,000 connections open, with 16,384 tasks and timers; verify that 4,000 waiting requests get their answers.
+- [ ] 19.1 Keep 8,000 connections open, with 24,576 tasks and timers; verify that 4,000 waiting requests get their answers.
 - [ ] 19.2 Measure the memory of an open connection.

@@ -16,7 +16,7 @@ use crate::context::TaskContext;
 
 /// Maximum number of non-terminal tasks admitted by one executor. Each one has a
 /// stack, which takes two of the 65,530 mappings that Linux gives a process.
-pub const MAX_ACTIVE_TASKS: usize = 16_384;
+pub const MAX_ACTIVE_TASKS: usize = 24_576;
 
 /// A task could not be admitted by its executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

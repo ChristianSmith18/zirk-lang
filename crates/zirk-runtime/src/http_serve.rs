@@ -40,6 +40,23 @@ pub(crate) const MOST_AT_ONCE: u64 = 8_000;
 /// time, when it runs fewer handlers. Each one takes up to two tasks.
 const LEAST_STREAMS: usize = 256;
 
+/// Tasks that a busy server always leaves to the program.
+const FOR_THE_PROGRAM: usize = 512;
+
+/// Requests that the HTTP/2 connections may hand over at the same time: as many
+/// as handlers, while there are tasks for them and for every connection.
+fn streams(limits: &Limits) -> usize {
+    let free = crate::task::MAX_ACTIVE_TASKS - FOR_THE_PROGRAM;
+    let for_streams = free.saturating_sub(2 * limits.max_connections) / 2;
+    limits.max_handlers.min(for_streams).max(LEAST_STREAMS)
+}
+
+/// The tasks of every connection fit, whatever the server asks for.
+const _: () = assert!(
+    2 * MOST_AT_ONCE as usize + 2 * LEAST_STREAMS + FOR_THE_PROGRAM
+        <= crate::task::MAX_ACTIVE_TASKS
+);
+
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
     Tcp(TcpListener),
@@ -258,7 +275,7 @@ where
     let reuse = limits.reuse.then(|| Reuse {
         budget: Arc::clone(&budget),
         phase: phase_updates,
-        streams: Arc::new(Semaphore::new(limits.max_handlers.max(LEAST_STREAMS))),
+        streams: Arc::new(Semaphore::new(streams(limits))),
         bodies: crate::http_body_memory::BodyMemory::new(&limits.server),
         here: limits.shared.then(|| {
             crate::http_here::Here::new(

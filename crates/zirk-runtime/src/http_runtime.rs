@@ -7791,7 +7791,8 @@ pub(crate) fn run_callback_with_deadline<T>(
     let timeout_nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
     let deadline_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_fired = Arc::clone(&deadline_fired);
-    let watchdog = crate::executor::spawn_unjoined(move || {
+    // Without a task to end it in time, the request is not answered.
+    let Some((_, watchdog)) = crate::executor::start_unjoined(move || {
         crate::executor::sleep(timeout_nanos);
         if crate::executor::current_task_cancel_requested() {
             return 0;
@@ -7799,7 +7800,9 @@ pub(crate) fn run_callback_with_deadline<T>(
         watchdog_fired.store(true, std::sync::atomic::Ordering::Release);
         crate::executor::cancel_current(owner);
         0
-    });
+    }) else {
+        return Err(HttpRuntimeError::Timeout);
+    };
     let _watchdog_guard = ServerHandlerWatchdog(watchdog);
 
     let started = std::time::Instant::now();

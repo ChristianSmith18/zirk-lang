@@ -2617,6 +2617,7 @@ where
 
 /// Spawns a task whose result nobody takes, so that it is freed when it ends
 /// instead of waiting for a join until the executor stops.
+#[cfg(test)]
 pub(crate) fn spawn_unjoined<F>(body: F) -> TaskId
 where
     F: FnOnce() -> usize + Send + 'static,
