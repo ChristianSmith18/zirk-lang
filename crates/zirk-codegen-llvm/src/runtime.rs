@@ -402,6 +402,11 @@ pub mod symbols {
     pub const HTTP_URL_RESOLVE: &str = "zirk_http_url_resolve";
     pub const HTTP_VALUE_OPERATION: &str = "zirk_http_value_operation";
     pub const NETWORK_OPERATION: &str = "zirk_network_operation";
+    pub const NETWORK_PLAIN_OPERATION: &str = "zirk_network_plain_operation";
+    pub const NETWORK_TLS_OPERATION: &str = "zirk_network_tls_operation";
+    pub const HTTP_COOKIE_OPERATION: &str = "zirk_http_cookie_operation";
+    pub const HTTP_CLIENT_OPERATION: &str = "zirk_http_client_operation";
+    pub const HTTP_SERVER_OPERATION: &str = "zirk_http_server_operation";
     pub const NETWORK_DNS_OPERATION: &str = "zirk_network_dns_operation";
     pub const NETWORK_TLS_CONFIGURATION_OPERATION: &str =
         "zirk_network_tls_configuration_operation";
@@ -1107,6 +1112,11 @@ pub struct Runtime<'ctx> {
     pub http_url_resolve: FunctionValue<'ctx>,
     pub http_value_operation: FunctionValue<'ctx>,
     pub network_operation: FunctionValue<'ctx>,
+    pub network_plain_operation: FunctionValue<'ctx>,
+    pub network_tls_operation: FunctionValue<'ctx>,
+    pub http_cookie_operation: FunctionValue<'ctx>,
+    pub http_client_operation: FunctionValue<'ctx>,
+    pub http_server_operation: FunctionValue<'ctx>,
     pub network_dns_operation: FunctionValue<'ctx>,
     pub network_tls_configuration_operation: FunctionValue<'ctx>,
     pub http_response_text: FunctionValue<'ctx>,
@@ -2839,6 +2849,76 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
     );
     let network_operation = module.add_function(
         symbols::NETWORK_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let network_plain_operation = module.add_function(
+        symbols::NETWORK_PLAIN_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let network_tls_operation = module.add_function(
+        symbols::NETWORK_TLS_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let http_cookie_operation = module.add_function(
+        symbols::HTTP_COOKIE_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let http_client_operation = module.add_function(
+        symbols::HTTP_CLIENT_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let http_server_operation = module.add_function(
+        symbols::HTTP_SERVER_OPERATION,
         void.fn_type(
             &[
                 context.i32_type().into(),
@@ -4694,6 +4774,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
         http_url_resolve,
         http_value_operation,
         network_operation,
+        network_plain_operation,
+        network_tls_operation,
+        http_cookie_operation,
+        http_client_operation,
+        http_server_operation,
         network_dns_operation,
         network_tls_configuration_operation,
         http_response_text,

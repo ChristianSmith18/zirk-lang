@@ -6,7 +6,10 @@
 
 - [x] 2.1 Reach the network from the executor through hooks.
 - [x] 2.2 Read known property names without the Unicode tables.
-- [ ] 2.3 Leave out what the smallest program still carries: tasks, threads and backtraces.
+- [x] 2.3 Leave out the backtraces of the smallest program. The engine of tasks stays: it also ends the program and attends signals.
+- [x] 2.4 Give the operations of cookies, of the HTTP client, of the HTTP server and of TLS their own entry.
+- [x] 2.5 Take the characters of a host name from the tables of `idna`, without a pattern.
+- [x] 2.6 Encode the responses of a server with gzip, without the Brotli encoder.
 
 ## 3. Libraries
 

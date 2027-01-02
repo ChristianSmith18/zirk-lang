@@ -42,6 +42,8 @@ mod io;
 mod journal;
 #[path = "../src/list.rs"]
 mod list;
+#[path = "../src/machine_memory.rs"]
+mod machine_memory;
 #[path = "../src/map.rs"]
 mod map;
 #[path = "../src/memory.rs"]
