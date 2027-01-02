@@ -29,7 +29,8 @@ pieces="$out/$target"
 rm -rf "$pieces"
 mkdir -p "$pieces"
 pieces="$(cd "$pieces" && pwd -P)"
-# The downloads of Cargo and what it built stay between runs.
+# The downloads of Cargo stay between runs. What it builds does not: in a folder
+# shared with the container, a compiler may not see yet what another one wrote.
 cache="$root/target/linux-pieces"
 mkdir -p "$cache"
 
@@ -38,7 +39,7 @@ docker run --rm -i \
     -e ARCH="$arch" -e RUST="$rust" -w /source \
     "rust:$rust-alpine" sh -eu <<'INSIDE'
 export RUSTUP_TOOLCHAIN="$RUST"
-export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR="/cache/$ARCH" CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/tmp/target CARGO_PROFILE_RELEASE_DEBUG=0
 triple="$ARCH-unknown-linux-musl"
 apk add -q --no-cache musl-dev gcc clang llvm perl make
 # The C library of the other processor, for the parts of the runtime in C. The
