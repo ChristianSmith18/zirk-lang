@@ -243,6 +243,9 @@ impl RequestDispatch {
             }
             Err(error) => return Err(error),
         };
+        // The coding that the program gave its response. What it writes then has
+        // it already.
+        let coded = response.headers.get("content-encoding").is_some();
         let response = match &self.accepted {
             Some(accepted) if is_sent_as_it_is(&response, accepted) => {
                 if response.body.len() >= MINIMUM_COMPRESSIBLE_BODY_BYTES {
@@ -257,7 +260,7 @@ impl RequestDispatch {
             }
             None => response,
         };
-        let (response, producer) = attach_http_response_producer(response)?;
+        let (response, producer) = attach_http_response_producer(response, coded)?;
         self.response_tx
             .send(response)
             .map_err(|_| HttpRuntimeError::Cancelled)?;
@@ -8358,8 +8361,11 @@ type AttachedHttpResponseProducer = (
     )>,
 );
 
+/// Gives the protocol what the program will write. It is encoded on the way
+/// with the coding in the headers, unless the program `coded` it.
 fn attach_http_response_producer(
     mut response: HttpResponseValues,
+    coded: bool,
 ) -> Result<AttachedHttpResponseProducer, HttpRuntimeError> {
     let Some(producer) = response.body_producer.take() else {
         return Ok((response, None));
@@ -8369,6 +8375,7 @@ fn attach_http_response_producer(
     let coding = response
         .headers
         .get("content-encoding")
+        .filter(|_| !coded)
         .and_then(|value| value.to_str().ok())
         .and_then(|coding| match coding.trim().to_ascii_lowercase().as_str() {
             "gzip" => Some(ContentCoding::Gzip),
@@ -13666,6 +13673,102 @@ mod tests {
         });
         server.join().unwrap();
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn what_the_program_wrote_encoded_is_not_encoded_again() {
+        unsafe extern "C" fn producer(
+            _context: *mut std::ffi::c_void,
+            chunk_index: u64,
+            out: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            if chunk_index == 0 {
+                unsafe { out.write(crate::array::alloc_byte_array(b"already gzip")) };
+            }
+            0
+        }
+
+        // The first bytes that leave, for a response whose program set
+        // `Content-Encoding`, or did not.
+        fn first_bytes(coded: bool) -> Bytes {
+            let sent = Arc::new(std::sync::Mutex::new(Bytes::new()));
+            let seen = Arc::clone(&sent);
+            let outcome = Executor::new().run_with_root(move || {
+                let mut request_headers = Headers::new();
+                request_headers.insert("accept-encoding", b"gzip").unwrap();
+                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+                let dispatch = RequestDispatch {
+                    limits: ServerLimits::default(),
+                    cancellation: Arc::new(RequestTaskCancellation::default()),
+                    expired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    response_tx,
+                    accepted: Some(AcceptEncoding::parse(&request_headers).unwrap()),
+                    transfer_timeout: HTTP_SERVER_TRANSFER_TIMEOUT,
+                };
+                let request = HttpRequestValues {
+                    method: zirk_runtime_core::http_values::HttpMethod::Get,
+                    method_token: "GET".to_owned(),
+                    url: zirk_runtime_core::http_values::Url::parse("http://localhost/").unwrap(),
+                    headers: Headers::new(),
+                    body: Vec::new(),
+                    client: None,
+                    refusal: None,
+                    pending: None,
+                };
+                let reader = crate::executor::spawn(move || {
+                    let first = block_on_current(async move {
+                        let response = response_rx.await.unwrap();
+                        let coding = response.headers.get("content-encoding").unwrap();
+                        assert_eq!(coding.as_bytes(), b"gzip");
+                        let mut body = response.body_stream.unwrap();
+                        let first = body.recv().await.unwrap().unwrap();
+                        while body.recv().await.is_some() {}
+                        first
+                    })
+                    .unwrap();
+                    *seen.lock().unwrap() = first;
+                    0
+                });
+                let handler = move |_| {
+                    let capture = crate::string::alloc_owned("coded body capture");
+                    let context = crate::http_api::HttpServerProducerContext {
+                        function: 0,
+                        captures: capture as usize,
+                        dispatch: 0,
+                    };
+                    let handle = unsafe {
+                        crate::http_api::zirk_http_server_producer_register(
+                            Some(producer),
+                            &context,
+                            capture,
+                        )
+                    };
+                    let mut headers = Headers::new();
+                    if coded {
+                        headers.insert("content-encoding", b"gzip").unwrap();
+                    }
+                    HttpResponseValues {
+                        status: HttpStatusCode::new(200).unwrap(),
+                        headers,
+                        body: Vec::new(),
+                        body_stream: None,
+                        body_producer: crate::http_api::take_http_server_producer(handle),
+                        protocol: HttpProtocolVersion::Unknown,
+                    }
+                };
+                dispatch
+                    .respond(request, handler, HandlerDeadline::Reactor)
+                    .unwrap();
+                crate::executor::await_task(reader)
+            });
+            assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+            let sent = sent.lock().unwrap();
+            sent.clone()
+        }
+
+        let _gc_guard = crate::collector::test_support::test_guard();
+        assert_eq!(&first_bytes(true)[..], b"already gzip");
+        assert!(first_bytes(false).starts_with(&[0x1f, 0x8b]));
     }
 
     #[test]
