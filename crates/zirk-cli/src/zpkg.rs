@@ -4054,8 +4054,12 @@ fn collect_api_program(
                 promoted_mutability: None,
             })
             .collect::<Vec<_>>();
-        let type_parameters =
-            api_checked_type_parameters(&function.type_params, &signature.type_params, checked);
+        let type_parameters = api_checked_type_parameters(
+            &function.type_params,
+            &signature.type_params,
+            checked,
+            sources,
+        );
         let returns = checked.describe_type(signature.returns);
         let throws = signature
             .throws
@@ -4185,7 +4189,7 @@ fn api_class(
                 .find(|candidate| candidate.span == field.span && candidate.name == field.name.name)
         });
         let ty = field_info.map_or_else(
-            || type_ref_text(&field.ty),
+            || type_ref_text(&field.ty, sources),
             |info| checked.describe_type(info.ty),
         );
         let mutability = field_info.map_or(field.mutability, |info| info.mutability);
@@ -4240,7 +4244,7 @@ fn api_class(
             })
         });
         let ty = field_info.map_or_else(
-            || type_ref_text(&parameter.ty),
+            || type_ref_text(&parameter.ty, sources),
             |info| checked.describe_type(info.ty),
         );
         let mutability = field_info.map_or(promoted.mutability, |info| info.mutability);
@@ -4280,7 +4284,7 @@ fn api_class(
             })
         });
         let parameters = method_info.map_or_else(
-            || api_source_parameters(&method.params),
+            || api_source_parameters(&method.params, sources),
             |info| api_resolved_parameters(&method.params, &info.params, checked),
         );
         let throws: Vec<String> = method_info.map_or_else(
@@ -4288,7 +4292,12 @@ fn api_class(
                 method
                     .throws
                     .as_ref()
-                    .map(|ty| type_ref_text(ty).split(" | ").map(str::to_owned).collect())
+                    .map(|ty| {
+                        type_ref_text(ty, sources)
+                            .split(" | ")
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default()
             },
             |info| {
@@ -4299,7 +4308,12 @@ fn api_class(
             },
         );
         let returns = method_info.map_or_else(
-            || method.return_type.as_ref().map(type_ref_text),
+            || {
+                method
+                    .return_type
+                    .as_ref()
+                    .map(|it| type_ref_text(it, sources))
+            },
             |info| Some(checked.describe_type(info.returns)),
         );
         let capabilities = checked
@@ -4316,9 +4330,14 @@ fn api_class(
                 if method.is_static { "static " } else { "" },
                 method.name.name,
                 api_generic_suffix(&method_info.map_or_else(
-                    || api_type_parameters(&method.type_params),
+                    || api_type_parameters(&method.type_params, sources),
                     |info| {
-                        api_checked_type_parameters(&method.type_params, &info.type_params, checked)
+                        api_checked_type_parameters(
+                            &method.type_params,
+                            &info.type_params,
+                            checked,
+                            sources,
+                        )
                     },
                 )),
                 api_parameters_text(&parameters),
@@ -4330,8 +4349,15 @@ fn api_class(
             throws,
             capabilities,
             type_parameters: method_info.map_or_else(
-                || api_type_parameters(&method.type_params),
-                |info| api_checked_type_parameters(&method.type_params, &info.type_params, checked),
+                || api_type_parameters(&method.type_params, sources),
+                |info| {
+                    api_checked_type_parameters(
+                        &method.type_params,
+                        &info.type_params,
+                        checked,
+                        sources,
+                    )
+                },
             ),
             mutability: None,
             is_static: method.is_static,
@@ -4353,7 +4379,7 @@ fn api_class(
         let parameters = constructor_index
             .and_then(|index| checked_class.and_then(|info| info.constructors.get(index)))
             .map_or_else(
-                || api_source_parameters(&constructor.params),
+                || api_source_parameters(&constructor.params, sources),
                 |infos| api_resolved_parameters(&constructor.params, infos, checked),
             );
         let throws: Vec<String> = constructor_index
@@ -4392,8 +4418,8 @@ fn api_class(
         });
     }
     let type_parameters = checked_class.map_or_else(
-        || api_type_parameters(&class.type_params),
-        |info| api_checked_type_parameters(&class.type_params, &info.type_params, checked),
+        || api_type_parameters(&class.type_params, sources),
+        |info| api_checked_type_parameters(&class.type_params, &info.type_params, checked, sources),
     );
     TypedApiDeclaration {
         kind: "class".into(),
@@ -4416,7 +4442,11 @@ fn api_class(
         mutability: None,
         is_static: false,
         extends: class.extends.as_ref().map(|base| base.name.clone()),
-        implements: class.implements.iter().map(type_ref_text).collect(),
+        implements: class
+            .implements
+            .iter()
+            .map(|it| type_ref_text(it, sources))
+            .collect(),
         members,
         nested: (class.nested.iter())
             .map(|nested| {
@@ -4460,7 +4490,7 @@ fn api_contract(
             })
         });
         let ty = property_info.map_or_else(
-            || type_ref_text(&property.ty),
+            || type_ref_text(&property.ty, sources),
             |info| checked.describe_type(info.ty),
         );
         let mutability = property_info.map_or(property.mutability, |info| info.mutability);
@@ -4500,7 +4530,7 @@ fn api_contract(
             })
         });
         let parameters = method_info.map_or_else(
-            || api_source_parameters(&method.params),
+            || api_source_parameters(&method.params, sources),
             |info| api_resolved_parameters(&method.params, &info.params, checked),
         );
         let throws: Vec<String> = method_info.map_or_else(
@@ -4508,7 +4538,12 @@ fn api_contract(
                 method
                     .throws
                     .as_ref()
-                    .map(|ty| type_ref_text(ty).split(" | ").map(str::to_owned).collect())
+                    .map(|ty| {
+                        type_ref_text(ty, sources)
+                            .split(" | ")
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default()
             },
             |info| {
@@ -4519,7 +4554,12 @@ fn api_contract(
             },
         );
         let returns = method_info.map_or_else(
-            || method.return_type.as_ref().map(type_ref_text),
+            || {
+                method
+                    .return_type
+                    .as_ref()
+                    .map(|it| type_ref_text(it, sources))
+            },
             |info| Some(checked.describe_type(info.returns)),
         );
         let capabilities = checked
@@ -4535,9 +4575,14 @@ fn api_contract(
                 "fn {}{}({}) -> {}{}",
                 method.name.name,
                 api_generic_suffix(&method_info.map_or_else(
-                    || api_type_parameters(&method.type_params),
+                    || api_type_parameters(&method.type_params, sources),
                     |info| {
-                        api_checked_type_parameters(&method.type_params, &info.type_params, checked)
+                        api_checked_type_parameters(
+                            &method.type_params,
+                            &info.type_params,
+                            checked,
+                            sources,
+                        )
                     },
                 )),
                 api_parameters_text(&parameters),
@@ -4549,8 +4594,15 @@ fn api_contract(
             throws,
             capabilities,
             type_parameters: method_info.map_or_else(
-                || api_type_parameters(&method.type_params),
-                |info| api_checked_type_parameters(&method.type_params, &info.type_params, checked),
+                || api_type_parameters(&method.type_params, sources),
+                |info| {
+                    api_checked_type_parameters(
+                        &method.type_params,
+                        &info.type_params,
+                        checked,
+                        sources,
+                    )
+                },
             ),
             mutability: None,
             is_static: method.is_static,
@@ -4565,8 +4617,10 @@ fn api_contract(
         });
     }
     let type_parameters = checked_contract.map_or_else(
-        || api_type_parameters(&contract.type_params),
-        |info| api_checked_type_parameters(&contract.type_params, &info.type_params, checked),
+        || api_type_parameters(&contract.type_params, sources),
+        |info| {
+            api_checked_type_parameters(&contract.type_params, &info.type_params, checked, sources)
+        },
     );
     TypedApiDeclaration {
         kind: contract.kind.as_str().into(),
@@ -4587,7 +4641,11 @@ fn api_contract(
         mutability: None,
         is_static: false,
         extends: None,
-        implements: contract.implements.iter().map(type_ref_text).collect(),
+        implements: contract
+            .implements
+            .iter()
+            .map(|it| type_ref_text(it, sources))
+            .collect(),
         members,
         nested: Vec::new(),
         variants: Vec::new(),
@@ -4607,7 +4665,7 @@ fn api_enum(
     documentation: &BTreeMap<String, String>,
     module_path: &[String],
 ) -> TypedApiDeclaration {
-    let type_parameters = api_type_parameters(&enumeration.type_params);
+    let type_parameters = api_type_parameters(&enumeration.type_params, sources);
     let variants = enumeration
         .variants
         .iter()
@@ -4618,7 +4676,7 @@ fn api_enum(
                 .iter()
                 .map(|field| TypedApiParameter {
                     name: field.name.name.clone(),
-                    ty: type_ref_text(&field.ty),
+                    ty: type_ref_text(&field.ty, sources),
                     optional: false,
                     variadic: false,
                     has_default: false,
@@ -4667,7 +4725,7 @@ fn api_alias(
     documentation: &BTreeMap<String, String>,
     module_path: &[String],
 ) -> TypedApiDeclaration {
-    let type_parameters = api_type_parameters(&alias.type_params);
+    let type_parameters = api_type_parameters(&alias.type_params, sources);
     TypedApiDeclaration {
         kind: "type".into(),
         name: alias.name.name.clone(),
@@ -4677,11 +4735,11 @@ fn api_alias(
             "type {}{} = {}",
             alias.name.name,
             api_generic_suffix(&type_parameters),
-            type_ref_text(&alias.target)
+            type_ref_text(&alias.target, sources)
         ),
         type_parameters,
         parameters: Vec::new(),
-        returns: Some(type_ref_text(&alias.target)),
+        returns: Some(type_ref_text(&alias.target, sources)),
         throws: Vec::new(),
         capabilities: Vec::new(),
         mutability: None,
@@ -4700,12 +4758,15 @@ fn api_alias(
     }
 }
 
-fn api_source_parameters(parameters: &[zirk_ast::Param]) -> Vec<TypedApiParameter> {
+fn api_source_parameters(
+    parameters: &[zirk_ast::Param],
+    sources: &zirk_diagnostics::SourceMap,
+) -> Vec<TypedApiParameter> {
     parameters
         .iter()
         .map(|parameter| TypedApiParameter {
             name: parameter.name.name.clone(),
-            ty: type_ref_text(&parameter.ty),
+            ty: type_ref_text(&parameter.ty, sources),
             optional: parameter.optional,
             variadic: parameter.variadic,
             has_default: parameter.default.is_some(),
@@ -4816,7 +4877,10 @@ fn portable_literal_expr(expression: &zirk_ast::Expr) -> Option<String> {
     })
 }
 
-fn api_type_parameters(parameters: &[TypeParam]) -> Vec<TypedApiGenericParameter> {
+fn api_type_parameters(
+    parameters: &[TypeParam],
+    sources: &zirk_diagnostics::SourceMap,
+) -> Vec<TypedApiGenericParameter> {
     parameters
         .iter()
         .map(|parameter| TypedApiGenericParameter {
@@ -4827,8 +4891,15 @@ fn api_type_parameters(parameters: &[TypeParam]) -> Vec<TypedApiGenericParameter
                 zirk_ast::Variance::Out => "out",
             }
             .into(),
-            constraints: parameter.constraints.iter().map(type_ref_text).collect(),
-            default: parameter.default.as_ref().map(type_ref_text),
+            constraints: parameter
+                .constraints
+                .iter()
+                .map(|it| type_ref_text(it, sources))
+                .collect(),
+            default: parameter
+                .default
+                .as_ref()
+                .map(|it| type_ref_text(it, sources)),
         })
         .collect()
 }
@@ -4837,9 +4908,10 @@ fn api_checked_type_parameters(
     source: &[TypeParam],
     checked_ids: &[u32],
     program: &zirk_sema::CheckedProgram,
+    sources: &zirk_diagnostics::SourceMap,
 ) -> Vec<TypedApiGenericParameter> {
     if checked_ids.is_empty() {
-        return api_type_parameters(source);
+        return api_type_parameters(source, sources);
     }
     checked_ids
         .iter()
@@ -4864,8 +4936,12 @@ fn api_checked_type_parameters(
                     .default
                     .map(|ty| program.describe_type(ty))
                     .or_else(|| {
-                        source_parameter
-                            .and_then(|parameter| parameter.default.as_ref().map(type_ref_text))
+                        source_parameter.and_then(|parameter| {
+                            parameter
+                                .default
+                                .as_ref()
+                                .map(|it| type_ref_text(it, sources))
+                        })
                     }),
             })
         })
@@ -4933,6 +5009,7 @@ fn api_throws_suffix(throws: &[String]) -> String {
 /// the one that decides how its value is read.
 pub(crate) fn resolve_type_aliases(
     program: &zirk_ast::Program,
+    sources: &zirk_diagnostics::SourceMap,
     bindings: &mut [PortableRouteParameterBinding],
 ) {
     for binding in bindings {
@@ -4944,7 +5021,7 @@ pub(crate) fn resolve_type_aliases(
             else {
                 break;
             };
-            let mut target = type_ref_text(&alias.target);
+            let mut target = type_ref_text(&alias.target, sources);
             if binding.type_name.ends_with('?') && !target.ends_with('?') {
                 target.push('?');
             }
@@ -4953,7 +5030,41 @@ pub(crate) fn resolve_type_aliases(
     }
 }
 
-fn type_ref_text(reference: &TypeRef) -> String {
+/// A type as its source has it, for the kinds that are more than a name with
+/// arguments: functions, objects, literals and groups.
+fn written_type(reference: &TypeRef, sources: &zirk_diagnostics::SourceMap) -> Option<String> {
+    let text = sources.file(reference.span.file).text();
+    let written = text.get(reference.span.start as usize..reference.span.end as usize)?;
+    let file = zirk_diagnostics::SourceFile::new("type", written);
+    let mut sink = zirk_diagnostics::DiagnosticSink::new();
+    // Token by token, so that no comment or line break goes along.
+    let tokens = zirk_lexer::tokenize(&file, &mut sink);
+    let words = (tokens.iter())
+        .filter_map(|token| written.get(token.span.start as usize..token.span.end as usize))
+        .filter(|word| !word.trim().is_empty())
+        .collect::<Vec<_>>();
+    (!sink.has_errors() && !words.is_empty()).then(|| words.join(" "))
+}
+
+fn is_plain(reference: &TypeRef) -> bool {
+    reference.function.is_none()
+        && reference.value.is_none()
+        && reference.template.is_none()
+        && !reference.grouped
+        && !reference.name.is_empty()
+        && !reference.name.starts_with('<')
+        && (reference.arguments.iter())
+            .chain(&reference.union_with)
+            .chain(&reference.intersection_with)
+            .all(is_plain)
+}
+
+fn type_ref_text(reference: &TypeRef, sources: &zirk_diagnostics::SourceMap) -> String {
+    if !is_plain(reference)
+        && let Some(written) = written_type(reference, sources)
+    {
+        return written;
+    }
     let mut value = reference.name.clone();
     if !reference.arguments.is_empty() {
         value.push('<');
@@ -4961,7 +5072,7 @@ fn type_ref_text(reference: &TypeRef) -> String {
             &reference
                 .arguments
                 .iter()
-                .map(type_ref_text)
+                .map(|it| type_ref_text(it, sources))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -4976,7 +5087,7 @@ fn type_ref_text(reference: &TypeRef) -> String {
             &reference
                 .union_with
                 .iter()
-                .map(type_ref_text)
+                .map(|it| type_ref_text(it, sources))
                 .collect::<Vec<_>>()
                 .join(" | "),
         );
@@ -4987,7 +5098,7 @@ fn type_ref_text(reference: &TypeRef) -> String {
             &reference
                 .intersection_with
                 .iter()
-                .map(type_ref_text)
+                .map(|it| type_ref_text(it, sources))
                 .collect::<Vec<_>>()
                 .join(" & "),
         );

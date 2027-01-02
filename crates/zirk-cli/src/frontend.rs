@@ -633,6 +633,7 @@ fn aggregate_framework_metadata_graph(
             Ok(mut bindings) => {
                 crate::zpkg::resolve_type_aliases(
                     checked.expanded_program.as_ref().unwrap_or(program),
+                    &loaded.sources,
                     &mut bindings,
                 );
                 bindings
