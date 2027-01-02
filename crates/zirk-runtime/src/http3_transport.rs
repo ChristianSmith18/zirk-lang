@@ -1694,7 +1694,7 @@ async fn perform_request(
     method: http::Method,
     headers: HeaderMap,
     body: Vec<u8>,
-    mut upload_body: Option<crate::http_runtime::HttpUploadBody>,
+    mut upload_body: Option<crate::http_sending::HttpUploadBody>,
     grant: Arc<EffectiveNetworkGrant>,
     response_headers_timeout: Duration,
     response_idle_timeout: Duration,
@@ -2124,6 +2124,7 @@ impl Http3ClientSession {
     pub(crate) fn request_streaming(
         self: &Arc<Self>,
         request: Request<()>,
+        size: Option<u64>,
         grant: Arc<EffectiveNetworkGrant>,
         response_headers_timeout: Duration,
         response_idle_timeout: Duration,
@@ -2148,7 +2149,7 @@ impl Http3ClientSession {
         }
         if first_chunk
             .as_ref()
-            .is_some_and(|chunk| chunk.len() > super::http_runtime::HTTP_UPLOAD_CHUNK_LIMIT)
+            .is_some_and(|chunk| chunk.len() > crate::http_sending::HTTP_UPLOAD_CHUNK_LIMIT)
         {
             return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
         }
@@ -2162,7 +2163,8 @@ impl Http3ClientSession {
         let method = request.method().clone();
         let headers = request.headers().clone();
         let owner = crate::executor::current_task();
-        let (mut upload, body) = crate::http_runtime::HttpUploadBody::channel(owner);
+        let (mut upload, body) =
+            crate::http_sending::HttpUploadBody::channel(owner, size, response_idle_timeout);
         let session = Arc::clone(self);
         let future = crate::network_future::spawn_on_reactor(async move {
             perform_request(
@@ -2200,7 +2202,7 @@ impl Http3ClientSession {
             if chunk.is_empty() {
                 break;
             }
-            if chunk.len() > super::http_runtime::HTTP_UPLOAD_CHUNK_LIMIT {
+            if chunk.len() > crate::http_sending::HTTP_UPLOAD_CHUNK_LIMIT {
                 drop(future);
                 return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
             }

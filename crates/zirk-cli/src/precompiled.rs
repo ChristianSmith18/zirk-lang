@@ -47,6 +47,170 @@ pub(crate) fn recompute_roots(module: &mut Module) {
     }
 }
 
+/// Leaves out of a package the parts of the standard library that its own code
+/// does not reach. Lowering gives every module all of them, and here no linker
+/// follows to drop the rest: whoever installs the package would receive it.
+///
+/// The functions of the package itself all stay, because a consumer may name
+/// any of them, also through a class table. Class layouts stay in their place,
+/// since a type is its position in the list; the table of a class that nothing
+/// names is emptied.
+pub(crate) fn leave_out_unused_library(
+    module: &mut Module,
+    package: &str,
+    exports: &[crate::zpkg::PortableIrExport],
+) -> Result<(), serde_json::Error> {
+    let prefix = crate::zpkg::portable_ir_function_name(package, "");
+    let library: HashSet<&str> = (compiler_module().functions.iter())
+        .map(|function| function.name.as_str())
+        .collect();
+    let exported: HashSet<&str> = exports.iter().map(|it| it.ir_symbol.as_str()).collect();
+    let is_root = |name: &str| {
+        let own = name.strip_prefix(&prefix).unwrap_or(name);
+        exported.contains(name)
+            || zirk_ir::is_unreachable_method(name)
+            // Generated code looks for some of them by the end of their name.
+            || zirk_ir::is_native_raiser(name)
+            || !(own.starts_with("std.") || library.contains(own))
+    };
+
+    let mut functions = HashMap::new();
+    let mut pending = Vec::new();
+    for function in &module.functions {
+        if is_root(&function.name) {
+            pending.push(function.name.clone());
+        }
+        functions.insert(function.name.clone(), serde_json::to_value(function)?);
+    }
+    let layouts = (module.objects.iter())
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut named = Named::default();
+    named.read(&serde_json::to_value(&module.contracts)?);
+    named.read(&serde_json::to_value(&module.closures)?);
+    named.read(&serde_json::to_value(&module.project_globals)?);
+
+    let library_classes: HashSet<&str> = (compiler_module().objects.iter())
+        .map(|layout| layout.name.as_str())
+        .collect();
+    for (class, layout) in module.objects.iter().enumerate() {
+        if !library_classes.contains(layout.name.as_str()) {
+            named.classes.insert(class as u64);
+        }
+    }
+
+    let mut kept = HashSet::new();
+    let mut read_layouts = BTreeSet::new();
+    loop {
+        pending.extend(
+            (named.words.iter())
+                .filter(|it| functions.contains_key(*it))
+                .cloned(),
+        );
+        let mut found = false;
+        while let Some(name) = pending.pop() {
+            if kept.insert(name.clone()) {
+                named.read(&functions[&name]);
+                found = true;
+            }
+        }
+        for class in named.classes.clone() {
+            if let Some(layout) = layouts.get(class as usize)
+                && read_layouts.insert(class as usize)
+            {
+                named.read(layout);
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+
+    let nothing = (module.functions.iter())
+        .map(|function| &function.name)
+        .find(|name| zirk_ir::is_unreachable_method(name))
+        .cloned();
+    // Without the function that fills an empty place, every table stays whole.
+    let Some(nothing) = nothing else {
+        return Ok(());
+    };
+    module.functions.retain(|it| kept.contains(&it.name));
+    let declared = compiler_declarations();
+    (module.externs).retain(|it| named.words.contains(&it.name) || !declared.contains(it));
+    for layout in &mut module.objects {
+        let in_contracts = (layout.contracts.iter_mut())
+            .flat_map(|table| table.methods.iter_mut().chain(&mut table.specializations));
+        let in_abstracts = (layout.abstracts.iter_mut()).flat_map(|table| &mut table.methods);
+        for symbol in (layout.methods.iter_mut())
+            .chain(in_contracts)
+            .chain(in_abstracts)
+        {
+            if functions.contains_key(symbol) && !kept.contains(symbol) {
+                symbol.clone_from(&nothing);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The runtime functions that mean the same in every module, because no type of
+/// theirs is a position in a list. Lowering declares them for every program,
+/// and generated code uses some that the IR does not name.
+fn compiler_declarations() -> Vec<zirk_ir::ExternFn> {
+    fn names_a_list(ty: &serde_json::Value) -> bool {
+        match ty {
+            serde_json::Value::Number(_) => true,
+            serde_json::Value::Array(items) => items.iter().any(names_a_list),
+            serde_json::Value::Object(members) => members.values().any(names_a_list),
+            _ => false,
+        }
+    }
+    (compiler_module().externs.iter())
+        .filter(|it| serde_json::to_value(it).is_ok_and(|it| !names_a_list(&it)))
+        .cloned()
+        .collect()
+}
+
+/// Declares again what [`leave_out_unused_library`] left out of a package.
+pub(crate) fn declare_runtime(module: &mut Module) {
+    let known: HashSet<String> = (module.externs.iter())
+        .map(|external| external.name.clone())
+        .collect();
+    let missing = compiler_declarations().into_iter();
+    (module.externs).extend(missing.filter(|it| !known.contains(&it.name)));
+}
+
+/// What a part of a module names: words, which include every symbol, and the
+/// positions of classes. Reading more than there is only keeps more.
+#[derive(Default)]
+struct Named {
+    words: HashSet<String>,
+    classes: BTreeSet<u64>,
+}
+
+impl Named {
+    fn read(&mut self, part: &serde_json::Value) {
+        match part {
+            serde_json::Value::String(word) => {
+                self.words.insert(word.clone());
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| self.read(item)),
+            serde_json::Value::Object(members) => {
+                for (name, value) in members {
+                    if name == "Object" || name.contains("class") {
+                        let several = value.as_array().into_iter().flatten();
+                        (self.classes)
+                            .extend(several.chain([value]).filter_map(serde_json::Value::as_u64));
+                    }
+                    self.read(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Every extern of a precompiled module must be a runtime symbol the compiler
 /// declares or a link to a function of a package it depends on. Anything else
 /// is native code. A consent check cannot be added to compiled IR with the

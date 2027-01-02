@@ -205,6 +205,10 @@ pub enum RouteParameterBinding {
     FormBody,
     /// The files that a form has with one name.
     FormFile,
+    /// The same, kept on disk while the request lasts.
+    FormFileOnDisk,
+    /// The file of a form that the handler reads while it arrives.
+    FormFileLive,
     /// The body as it was sent, as `String` or `Array<Byte>`.
     Body,
     /// The `HTTPRequest` itself.
@@ -217,7 +221,7 @@ pub enum RouteParameterBinding {
 
 impl RouteParameterBinding {
     /// The names that `RouteParameterDescriptor.binding` accepts.
-    pub const NAMES: [(&str, Self); 12] = [
+    pub const NAMES: [(&str, Self); 14] = [
         ("path", Self::Path),
         ("query", Self::Query),
         ("header", Self::Header),
@@ -225,6 +229,8 @@ impl RouteParameterBinding {
         ("json_body", Self::JsonBody),
         ("form_body", Self::FormBody),
         ("form_file", Self::FormFile),
+        ("form_file_on_disk", Self::FormFileOnDisk),
+        ("form_file_live", Self::FormFileLive),
         ("body", Self::Body),
         ("dependency", Self::Dependency),
         ("request", Self::Request),
@@ -236,19 +242,27 @@ impl RouteParameterBinding {
         (Self::NAMES.iter()).find_map(|(known, binding)| (*known == name).then_some(*binding))
     }
 
-    /// Whether the value is part of what the client sent.
-    pub fn is_sent(self) -> bool {
+    /// Whether it is a file of a form, wherever its content is.
+    pub fn is_file(self) -> bool {
         matches!(
             self,
-            Self::Path
-                | Self::Query
-                | Self::Header
-                | Self::Cookie
-                | Self::JsonBody
-                | Self::FormBody
-                | Self::FormFile
-                | Self::Body
+            Self::FormFile | Self::FormFileOnDisk | Self::FormFileLive
         )
+    }
+
+    /// Whether the value is part of what the client sent.
+    pub fn is_sent(self) -> bool {
+        self.is_file()
+            || matches!(
+                self,
+                Self::Path
+                    | Self::Query
+                    | Self::Header
+                    | Self::Cookie
+                    | Self::JsonBody
+                    | Self::FormBody
+                    | Self::Body
+            )
     }
 }
 

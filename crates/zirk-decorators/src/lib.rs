@@ -7820,7 +7820,7 @@ fn decode_framework_metadata_emission(
                 intrinsic.span,
                 "route bindings require a supported source, a non-negative parameter position, and closed validators",
                 Some(
-                    "use path, query, header, cookie, json_body, form_body, form_file, body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
+                    "use path, query, header, cookie, json_body, form_body, form_file, form_file_on_disk, form_file_live, body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
                 ),
             ));
         }

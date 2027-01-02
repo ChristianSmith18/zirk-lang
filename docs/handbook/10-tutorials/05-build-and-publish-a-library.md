@@ -6,8 +6,8 @@ Create `slug`, a library with one published pure function and no authority.
 project {
     name: "slug";
     version: "1.0.0";
-    type: library;
-    entry: "src/slug.zrk";
+    type: package;
+    root: "src/slug.zrk";
 }
 ```
 

@@ -119,3 +119,11 @@
 - [x] 16.2 Bound the memory of all the bodies of a server with `max_body_memory_bytes`; verify HTTP/1.1 and HTTP/2 with more large bodies than fit.
 - [x] 16.3 Accept 1,024 connections and handlers without configuration.
 - [ ] 16.4 Run the full suite and `openspec validate --strict`.
+
+## 17. Bodies larger than the memory
+
+- [x] 17.1 Receive a form by parts in a route, with its own limit; verify 2 GB, a body without length, a slow client, a silent one, one that leaves, a refusal before reading, many at once, and HTTP/2.
+- [ ] 17.2 The same over HTTP/3.
+- [x] 17.3 Keep the files of a form on disk, temporary or in a folder that the program chooses; verify a failure, a client that leaves, and a folder without permission.
+- [x] 17.4 Send a large body by parts from the client.
+- [ ] 17.5 Run the full suite and `openspec validate --strict`.
