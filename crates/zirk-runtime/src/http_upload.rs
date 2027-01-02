@@ -35,8 +35,8 @@ const MOST_IN_MEMORY: usize = 16 * 1024 * 1024;
 /// peer, which may be sending it, gets the answer.
 const DISCARDED_BYTES: usize = 16 * 1024 * 1024;
 const DISCARD_TIME: Duration = Duration::from_secs(5);
-/// How much is joined before it is written to disk.
-const WRITTEN_BYTES: usize = 256 * 1024;
+/// Pieces smaller than this are joined before they are written to disk.
+const WRITTEN_BYTES: usize = 64 * 1024;
 
 /// What a body may take. Times count only while the program waits for the peer.
 #[derive(Debug, Clone, Copy)]
@@ -631,8 +631,13 @@ impl PendingUpload {
             let mut waiting = Vec::new();
             loop {
                 reading.fill().await?;
-                let ended = reading.rest.is_empty();
-                waiting.extend_from_slice(&std::mem::take(&mut reading.rest));
+                let piece = std::mem::take(&mut reading.rest);
+                let ended = piece.is_empty();
+                if waiting.is_empty() && piece.len() >= WRITTEN_BYTES {
+                    file = on_disk(move || file.write(&piece).map(|()| file)).await?;
+                    continue;
+                }
+                waiting.extend_from_slice(&piece);
                 if !waiting.is_empty() && (ended || waiting.len() >= WRITTEN_BYTES) {
                     (file, waiting) = on_disk(move || {
                         file.write(&waiting)?;
@@ -1013,8 +1018,12 @@ mod tests {
     #[test]
     fn half_of_the_handlers_receive_uploads_and_each_gives_its_place_back() {
         static RECEIVING: AtomicUsize = AtomicUsize::new(0);
-        let most = |handlers| ServerLimits::default().sharing(handlers).uploads_at_once;
+        use crate::http_limits::uploads_for;
+        let most = |handlers| uploads_for(handlers, None);
         assert_eq!([1, 64, 1024, 4096].map(most), [16, 32, 256, 256]);
+        // A container of 256 MiB, and one of 8 GiB.
+        assert_eq!(uploads_for(1024, Some(256 << 20)), 128);
+        assert_eq!(uploads_for(1024, Some(8 << 30)), 256);
         let mut places: Vec<_> = (0..32)
             .map(|_| Place::take(&RECEIVING, 32).unwrap())
             .collect();

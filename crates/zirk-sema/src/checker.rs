@@ -41,6 +41,7 @@ mod failure_text;
 mod field_throws;
 mod generators;
 mod lambda_context;
+mod lock_views;
 mod loop_flow;
 mod native_memory;
 mod resource_escape;
@@ -3008,6 +3009,31 @@ pub struct EffectSummary {
     pub complete: bool,
 }
 
+impl EffectSummary {
+    const NONE: Self = Self {
+        may_suspend: false,
+        may_block: false,
+        may_spawn: false,
+        uses_channel: false,
+        complete: true,
+    };
+    const UNKNOWN: Self = Self {
+        may_suspend: true,
+        may_block: true,
+        may_spawn: true,
+        uses_channel: false,
+        complete: false,
+    };
+
+    fn add(&mut self, other: Self) {
+        self.may_suspend |= other.may_suspend;
+        self.may_block |= other.may_block;
+        self.may_spawn |= other.may_spawn;
+        self.uses_channel |= other.uses_channel;
+        self.complete &= other.complete;
+    }
+}
+
 /// What a call may run, as far as worker-thread code is concerned.
 #[derive(Debug, Clone)]
 enum WorkerCallee {
@@ -3734,6 +3760,10 @@ struct Checker<'a> {
     /// Calls must bridge those two identities before entering either graph.
     callable_span_by_declaration: HashMap<Span, Span>,
     local_suspend_seeds: HashMap<Span, EffectSummary>,
+    /// The same effects as a lock's closure reads them, where a call of a
+    /// method with known targets is not an unknown one.
+    lock_effect_seeds: HashMap<Span, EffectSummary>,
+    lock_view_calls: Vec<lock_views::LockViewCall>,
     callable_spans: HashSet<Span>,
     parallel_calls: Vec<(Span, Option<Span>)>,
     /// What each callable does that a worker thread cannot: the first such
@@ -5146,6 +5176,8 @@ impl<'a> Checker<'a> {
             capability_function_calls: HashMap::new(),
             callable_span_by_declaration: HashMap::new(),
             local_suspend_seeds: HashMap::new(),
+            lock_effect_seeds: HashMap::new(),
+            lock_view_calls: Vec::new(),
             callable_spans: HashSet::new(),
             parallel_calls: Vec::new(),
             worker_operations: HashMap::new(),
@@ -5687,52 +5719,40 @@ impl<'a> Checker<'a> {
         self.sink.emit(d);
     }
 
-    fn mark_may_spawn(&mut self) {
+    fn seed_effects(&mut self, effects: EffectSummary) {
         if let Some(function) = self.current_function {
-            let summary = self
-                .local_suspend_seeds
-                .entry(function)
-                .or_insert(EffectSummary {
-                    may_suspend: false,
-                    may_block: false,
-                    may_spawn: false,
-                    uses_channel: false,
-                    complete: true,
-                });
-            summary.may_spawn = true;
+            let seed = self.local_suspend_seeds.entry(function);
+            seed.or_insert(EffectSummary::NONE).add(effects);
         }
+        self.seed_lock_effects(effects);
+    }
+
+    fn seed_lock_effects(&mut self, effects: EffectSummary) {
+        if let Some(function) = self.current_function {
+            let seed = self.lock_effect_seeds.entry(function);
+            seed.or_insert(EffectSummary::NONE).add(effects);
+        }
+    }
+
+    fn mark_may_spawn(&mut self) {
+        self.seed_effects(EffectSummary {
+            may_spawn: true,
+            ..EffectSummary::NONE
+        });
     }
 
     fn mark_may_suspend(&mut self) {
-        if let Some(function) = self.current_function {
-            let summary = self
-                .local_suspend_seeds
-                .entry(function)
-                .or_insert(EffectSummary {
-                    may_suspend: false,
-                    may_block: false,
-                    may_spawn: false,
-                    uses_channel: false,
-                    complete: true,
-                });
-            summary.may_suspend = true;
-        }
+        self.seed_effects(EffectSummary {
+            may_suspend: true,
+            ..EffectSummary::NONE
+        });
     }
 
     fn mark_may_block(&mut self) {
-        if let Some(function) = self.current_function {
-            let summary = self
-                .local_suspend_seeds
-                .entry(function)
-                .or_insert(EffectSummary {
-                    may_suspend: false,
-                    may_block: false,
-                    may_spawn: false,
-                    uses_channel: false,
-                    complete: true,
-                });
-            summary.may_block = true;
-        }
+        self.seed_effects(EffectSummary {
+            may_block: true,
+            ..EffectSummary::NONE
+        });
     }
 
     /// Records scheduler and host effects for compiler-owned standard-library
@@ -5840,6 +5860,7 @@ impl<'a> Checker<'a> {
             | "std.net.udp.bind"
             | "std.net.operation"
             | "std.net.dns_operation"
+            | "std.net.tls_operation"
             | "std.net.tls_configuration_operation" => self.mark_may_suspend(),
             "std.net.udp.send"
             | "std.net.udp.send_to"
@@ -5860,7 +5881,9 @@ impl<'a> Checker<'a> {
             | "std.http.client_request"
             | "std.http.client_enable_cookies"
             | "std.http.client_clear_cookies"
-            | "std.http.value_operation"
+            | "std.http.cookie_operation"
+            | "std.http.client_operation"
+            | "std.http.server_operation"
             | "std.http.client_close"
             | "std.http.head"
             | "std.http.query"
@@ -5876,37 +5899,25 @@ impl<'a> Checker<'a> {
     }
 
     fn mark_uses_channel(&mut self) {
-        if let Some(function) = self.current_function {
-            let summary = self
-                .local_suspend_seeds
-                .entry(function)
-                .or_insert(EffectSummary {
-                    may_suspend: false,
-                    may_block: false,
-                    may_spawn: false,
-                    uses_channel: false,
-                    complete: true,
-                });
-            summary.uses_channel = true;
-        }
+        self.seed_effects(EffectSummary {
+            uses_channel: true,
+            ..EffectSummary::NONE
+        });
     }
 
     fn mark_suspend_unknown(&mut self) {
+        self.mark_dispatch_unknown();
+        self.seed_lock_effects(EffectSummary::UNKNOWN);
+    }
+
+    /// A call whose target depends on its receiver. The effects of a lock's
+    /// closure do not count it: `known_dispatch` says when its targets are
+    /// known.
+    fn mark_dispatch_unknown(&mut self) {
         if let Some(function) = self.current_function {
-            let summary = self
-                .local_suspend_seeds
-                .entry(function)
-                .or_insert(EffectSummary {
-                    may_suspend: false,
-                    may_block: false,
-                    may_spawn: false,
-                    uses_channel: false,
-                    complete: true,
-                });
-            summary.may_suspend = true;
-            summary.may_block = true;
-            summary.may_spawn = true;
-            summary.complete = false;
+            let seed = self.local_suspend_seeds.entry(function);
+            seed.or_insert(EffectSummary::NONE)
+                .add(EffectSummary::UNKNOWN);
         }
     }
 
@@ -5995,7 +6006,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn build_suspend_summaries(&self, program: &Program) -> HashMap<Span, EffectSummary> {
+    fn build_suspend_summaries(
+        &self,
+        program: &Program,
+        seeds: &HashMap<Span, EffectSummary>,
+    ) -> HashMap<Span, EffectSummary> {
         fn class_method_spans(class: &zirk_ast::ClassDecl, spans: &mut Vec<Span>) {
             spans.extend(
                 class
@@ -6024,16 +6039,7 @@ impl<'a> Checker<'a> {
             .map(|span| {
                 (
                     *span,
-                    self.local_suspend_seeds
-                        .get(span)
-                        .copied()
-                        .unwrap_or(EffectSummary {
-                            may_suspend: false,
-                            may_block: false,
-                            may_spawn: false,
-                            uses_channel: false,
-                            complete: true,
-                        }),
+                    seeds.get(span).copied().unwrap_or(EffectSummary::NONE),
                 )
             })
             .collect();
@@ -6393,7 +6399,7 @@ impl<'a> Checker<'a> {
         self.revisit_clone_answers();
         self.verify_implementation_throws();
 
-        let suspend_summaries = self.build_suspend_summaries(program);
+        let suspend_summaries = self.build_suspend_summaries(program, &self.local_suspend_seeds);
         let callable_capability_effects = self.build_capability_summaries(program);
         let worker_reach = self.build_worker_reach();
         let reported = self.validate_worker_calls(program, &worker_reach);
@@ -6402,7 +6408,11 @@ impl<'a> Checker<'a> {
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries, &worker_reach);
-        self.validate_mutex_callback_effects(&suspend_summaries);
+        if !self.mutex_callbacks.is_empty() {
+            let lock_effects = self.build_suspend_summaries(program, &self.lock_effect_seeds);
+            self.validate_mutex_callback_effects(&lock_effects);
+            self.validate_lock_view_calls(program);
+        }
         let declarations_only = self.only_bodies.is_some();
         let http_routes = if declarations_only {
             Vec::new()
@@ -10232,6 +10242,8 @@ impl<'a> Checker<'a> {
             | Base::Time
             | Base::DateTime
             | Base::Instant
+            | Base::ZonedDateTime
+            | Base::TimeZone
             | Base::Period => true,
             // The unified tagged clock/calendar value has a canonical runtime
             // token representation shared by the native and interpreter paths.
@@ -26616,17 +26628,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Only a tuple's members can be reached through a lock view so far.
-    fn reject_class_view_field(&mut self, object: Type, span: Span) {
-        if object.borrowed_scope().is_some() && matches!(object.base, Base::Class(_)) {
-            self.not_lowered(
-                span,
-                "a field of a class held by a lock, reached through its view",
-                "protect the value itself, or a tuple",
-            );
-        }
-    }
-
     /// The static field that `place` is, or is reached through.
     fn static_field_in(&mut self, place: &Expr) -> Option<(String, Type)> {
         match place {
@@ -26675,7 +26676,6 @@ impl<'a> Checker<'a> {
             }
         }
         let object = self.check_expr(&field.object);
-        self.reject_class_view_field(object, field.name.span);
         if let Base::Union(id) = object.base {
             let alternatives = self.unions.get(id as usize).cloned().unwrap_or_default();
             let mut destination_types = Vec::new();
@@ -27576,6 +27576,11 @@ impl<'a> Checker<'a> {
             other => self.check_expr(other),
         };
         let element = self.element_type(iterable, stmt.iterable.span());
+        let element = if self.is_copied_from_borrowed_view(element) {
+            element
+        } else {
+            self.borrowed_projection(iterable, element)
+        };
 
         self.scopes.push();
         self.declare_local(Binding {
@@ -28509,40 +28514,18 @@ impl<'a> Checker<'a> {
                 borrowed.iter().all(|ty| ty.borrowed_scope() == scope)
                     && ty.borrowed_scope() == scope
             });
-            let scalar_value_operation = (match expr {
-                // A type test reads which member the value holds and answers
-                // with a `Boolean`; nothing of the view survives it.
-                Expr::Binary(binary) if binary.op == BinaryOp::Is => true,
-                Expr::Binary(binary) => {
-                    is_borrowed_scalar_value(ty)
-                        && self
-                            .expr_types
-                            .get(&binary.left.span())
-                            .is_some_and(|ty| is_borrowed_scalar_value(*ty))
-                        && self
-                            .expr_types
-                            .get(&binary.right.span())
-                            .is_some_and(|ty| is_borrowed_scalar_value(*ty))
-                }
-                Expr::Unary(unary) => {
-                    is_borrowed_scalar_value(ty)
-                        && self
-                            .expr_types
-                            .get(&unary.operand.span())
-                            .is_some_and(|ty| is_borrowed_scalar_value(*ty))
-                }
-                _ => false,
-            }) || (matches!(expr, Expr::Field(_))
-                && is_borrowed_scalar_value(ty));
-            let copies_text = self.copies_borrowed_text(expr);
-            if copies_text {
-                ty = without_borrowed_scope(ty);
+            // A type test reads which member the value holds and answers with a
+            // `Boolean`; nothing of the view survives it.
+            let type_test = matches!(expr, Expr::Binary(binary) if binary.op == BinaryOp::Is);
+            let modeled = if borrowed.is_empty() {
+                None
+            } else {
+                self.view_operation(expr, ty)
+            };
+            if let Some(modeled) = modeled {
+                ty = modeled;
             }
-            if !borrowed.is_empty()
-                && !retains_one_region
-                && !scalar_value_operation
-                && !copies_text
-            {
+            if !borrowed.is_empty() && !retains_one_region && !type_test && modeled.is_none() {
                 self.borrowed_view_escape(
                     expr.span(),
                     "used by an operation without a checked borrowed-view rule",
@@ -28575,6 +28558,9 @@ impl<'a> Checker<'a> {
             } else {
                 self.result_projections.insert(expr.span(), raw_ty);
                 ty = value_ty.as_nullable();
+                if let Some(scope) = raw_ty.borrowed_scope() {
+                    ty = ty.as_borrowed_in(scope);
+                }
             }
         }
 
@@ -29935,9 +29921,15 @@ impl<'a> Checker<'a> {
         let class_hint =
             (compares && matches!(left.base, Base::ClassRef(_))).then(|| left.without_null());
         self.expected_type = operand_expected.or(class_hint).or_else(|| {
-            (is_num_literal(&expr.right) && !is_num_literal(&expr.left))
-                .then(|| numeric_hint(left))
-                .flatten()
+            if is_num_literal(&expr.right) {
+                return (!is_num_literal(&expr.left))
+                    .then(|| numeric_hint(left))
+                    .flatten();
+            }
+            // The fallback of `??` stands where the value would: `[]` takes
+            // the type of the list that may be absent.
+            (expr.op == BinaryOp::Coalesce && !left.is_unknown())
+                .then(|| without_borrowed_scope(left.without_null()))
         });
         let type_test_target = if expr.op == BinaryOp::Is
             && let Expr::Path(type_name) = &*expr.right
@@ -34153,6 +34145,8 @@ impl<'a> Checker<'a> {
                 return (receiver, Type::UNKNOWN, false);
             };
             if !index.is_unknown() && !map.key.accepts(index) {
+                // Looking a key up keeps nothing, so a part of a lock's view serves.
+                let index = without_borrowed_scope(index);
                 self.expect_assignable(map.key, index, expr.index.span(), "the key");
             }
             let value = self.borrowed_projection(receiver, map.value);
@@ -34503,7 +34497,6 @@ impl<'a> Checker<'a> {
             .map(|path| path.project(expr.name.name.clone()));
         self.preserve_result_exprs.insert(expr.object.span());
         let object = self.check_expr(&expr.object);
-        self.reject_class_view_field(object, expr.name.span);
 
         // `collection.parallel` (design D2/D3 of `parallel-cpu-regions`):
         // typed identically to `collection` itself (spec `zirk-type-system`,
@@ -36323,38 +36316,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Whether `expr` makes a new text from views of a text or a scalar, with
-    /// `view.clone()` or inside another text, so nothing of the view is left
-    /// in it.
-    fn copies_borrowed_text(&self, expr: &Expr) -> bool {
-        let is_text = |part: &Expr| {
-            matches!(part, Expr::Path(_))
-                && (self.expr_types.get(&part.span())).is_some_and(|ty| {
-                    !ty.nullable && (ty.base == Base::String || is_borrowed_scalar_value(*ty))
-                })
-        };
-        let is_string = |part: &Expr| {
-            (self.expr_types.get(&part.span())).is_some_and(|ty| ty.base == Base::String)
-        };
-        match expr {
-            Expr::Call(call) => match &*call.callee {
-                Expr::Field(field) => {
-                    field.name.name == "clone"
-                        && !field.safe
-                        && call.args.is_empty()
-                        && is_text(&field.object)
-                        && is_string(&field.object)
-                }
-                _ => false,
-            },
-            Expr::Interpolated(text) => text.parts.iter().all(|part| match part {
-                InterpolatedPart::Expr(part) => is_text(part),
-                _ => true,
-            }),
-            _ => false,
-        }
-    }
-
     fn borrowed_view_escape(&mut self, span: Span, destination: &str) {
         self.error(
             BORROWED_VIEW_ESCAPE_CODE,
@@ -37356,7 +37317,11 @@ impl<'a> Checker<'a> {
         // Receiver dispatch is not closed-world here: a class override,
         // contract implementation or generic constraint may add a suspending
         // target. Keep it conservative until those edges are modeled.
-        self.mark_suspend_unknown();
+        if self.known_dispatch(object, expr) {
+            self.mark_dispatch_unknown();
+        } else {
+            self.mark_suspend_unknown();
+        }
         if self.parallel_depth > 0 {
             self.parallel_calls.push((expr.span, None));
         }

@@ -95,6 +95,7 @@ mod input;
 mod io;
 mod journal;
 mod list;
+mod machine_memory;
 mod map;
 mod memory;
 mod terminal;

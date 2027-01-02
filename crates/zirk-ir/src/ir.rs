@@ -1575,9 +1575,15 @@ impl Instruction {
 /// so that a program links only the code it uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NetworkEntry {
+    /// All of `std.net`. Only packages made before the entries below have it.
     General,
+    Addresses,
     Dns,
+    Tls,
     TlsConfiguration,
+    HttpCookies,
+    HttpClient,
+    HttpServer,
 }
 
 /// What an instruction does.
@@ -2948,7 +2954,8 @@ pub enum InstKind {
         enum_id: u32,
     },
     /// Runs one cookie-jar or HTTP-client operation, returning a `Result`
-    /// whose success value is a `String`.
+    /// whose success value is a `String`. Only packages made before these had
+    /// their own [`NetworkEntry`] have it.
     HttpValueOperation {
         op: Operand,
         handle: Operand,
@@ -2956,7 +2963,7 @@ pub enum InstKind {
         data: Operand,
         enum_id: u32,
     },
-    /// Runs one `std.net` operation, returning a `Result` whose success value
+    /// Runs one `std.net` or `std.http` operation, returning a `Result` whose success value
     /// is a `String`.
     NetworkOperation {
         entry: NetworkEntry,

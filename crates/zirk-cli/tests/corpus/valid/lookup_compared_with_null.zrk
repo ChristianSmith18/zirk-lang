@@ -1,0 +1,36 @@
+// A lookup that finds nothing is `null` also where it is compared at once.
+import { stdout } from std.io;
+
+class Item {
+    construct() { }
+}
+
+class Shelf {
+    construct(private inmut items: Map<String, Item>, private inmut names: Map<String, String>) { }
+
+    misses(key: String): Boolean { return this.items.get(key) == null; }
+
+    has(key: String): Boolean {
+        if null != this.items.get(key) { return true; }
+        return false;
+    }
+
+    is_new(key: String, known: Item?): Boolean {
+        return known == null && this.names.get(key) == null;
+    }
+}
+
+fn main(): Void {
+    inmut items: Map<String, Item> = Map();
+    items.set("lamp", Item());
+    inmut names: Map<String, String> = Map();
+    names.set("lamp", "a lamp");
+    inmut shelf = Shelf(items, names);
+    for key in ["lamp", "table"] {
+        stdout.println("{key} {shelf.misses(key)} {shelf.has(key)} {shelf.is_new(key, null)}");
+    }
+    inmut empty: List<Int32> = List();
+    stdout.println("{empty.get(0) == null} {items.get("lamp") == null} {names.get("none") != null}");
+}
+
+main();
