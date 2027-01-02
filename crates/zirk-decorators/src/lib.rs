@@ -16467,13 +16467,10 @@ mod tests {
             &mut cold_sink,
         )
         .expect("cold expansion");
-        let entry = std::fs::read_dir(&cache_directory)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        std::fs::write(entry, b"not valid cache json").unwrap();
+        // All of them: a system lists them in the order that it wants.
+        for entry in std::fs::read_dir(&cache_directory).unwrap() {
+            std::fs::write(entry.unwrap().path(), b"not valid cache json").unwrap();
+        }
 
         let (mut warm_sources, warm_program, mut warm_sink) = parsed(source);
         let recomputed = expand_with_project_cache(

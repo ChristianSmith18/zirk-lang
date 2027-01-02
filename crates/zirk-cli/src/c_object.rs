@@ -416,6 +416,7 @@ mod tests {
     }
 
     /// The object of `c` for `target`, which needs no headers.
+    #[cfg(target_os = "macos")]
     fn object(target: &str, c: &str) -> Vec<u8> {
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -435,7 +436,9 @@ mod tests {
         output.stdout
     }
 
+    #[cfg(target_os = "macos")]
     const LINUX: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+    #[cfg(target_os = "macos")]
     const MACOS: [&str; 2] = ["x86_64-apple-macos13", "arm64-apple-macos13"];
 
     /// Apart from macOS and Linux, the compiler of the system may be GCC.

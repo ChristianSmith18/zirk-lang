@@ -3577,38 +3577,67 @@ static OWN_FILES: Mutex<BTreeMap<String, FileIdentity>> = Mutex::new(BTreeMap::n
 
 #[cfg(unix)]
 type FileIdentity = (u64, u64);
-#[cfg(not(unix))]
-type FileIdentity = ();
+#[cfg(windows)]
+type FileIdentity = win32::Identity;
 
 #[cfg(unix)]
-fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
+fn file_identity(file: &std::fs::File) -> io::Result<FileIdentity> {
+    file.metadata().map(|metadata| identity_in(&metadata))
+}
+#[cfg(unix)]
+fn identity_in(metadata: &std::fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
-#[cfg(not(unix))]
-fn file_identity(_: &std::fs::Metadata) -> FileIdentity {}
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> io::Result<FileIdentity> {
+    win32::identity(file).map_err(|_| io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// The identity of the file that `path` names itself, which is not a link.
+fn identity_at(path: &str) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        found.is_file().then(|| identity_in(&found))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        let found = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        if !found.metadata().ok()?.is_file() {
+            return None;
+        }
+        file_identity(&found).ok()
+    }
+}
 
 fn own_files() -> std::sync::MutexGuard<'static, BTreeMap<String, FileIdentity>> {
     (OWN_FILES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `path` has no link in it, so that it names the file and nothing else.
-pub(crate) fn own_file(path: &str, metadata: &std::fs::Metadata) {
-    own_files().insert(path.to_owned(), file_identity(metadata));
+pub(crate) fn own_file(path: &str, file: &std::fs::File) -> io::Result<()> {
+    own_files().insert(path.to_owned(), file_identity(file)?);
+    Ok(())
 }
 
 pub(crate) fn disown_file(path: &str) {
     own_files().remove(path);
 }
 
-fn is_own_file(capability: &str, path: &str) -> bool {
+pub(crate) fn is_own_file(capability: &str, path: &str) -> bool {
     matches!(
         capability,
         "filesystem.read" | "filesystem.write" | "filesystem.metadata"
-    ) && own_files().get(path).is_some_and(|own| {
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|found| found.is_file() && file_identity(&found) == *own)
-    })
+    ) && (own_files().get(path)).is_some_and(|own| identity_at(path) == Some(*own))
 }
 
 fn authorize(capability: &str, path: &str) -> Result<(), FsError> {
@@ -3870,6 +3899,26 @@ impl UploadFolder {
     }
 
     /// A new file for the current user only.
+    #[cfg(windows)]
+    pub(crate) fn create(&self, name: &str) -> io::Result<std::fs::File> {
+        let create = || {
+            win32::require_access_control(&self.directory)?;
+            let security = win32::OwnerOnly::for_current_user()?;
+            win32::create_private_to_write(&self.directory, name.as_ref(), &security)
+        };
+        create().map_err(|error| {
+            io::Error::from(match error {
+                FsError::AlreadyExists => io::ErrorKind::AlreadyExists,
+                FsError::PermissionDenied => io::ErrorKind::PermissionDenied,
+                FsError::NotFound => io::ErrorKind::NotFound,
+                FsError::Unsupported => io::ErrorKind::Unsupported,
+                _ => io::ErrorKind::Other,
+            })
+        })
+    }
+
+    /// A new file for the current user only.
+    #[cfg(not(windows))]
     pub(crate) fn create(&self, name: &str) -> io::Result<std::fs::File> {
         match create_temporary_object(&self.directory, name.as_ref(), false)? {
             TemporaryObject::File(file) => Ok(file.into_std()),

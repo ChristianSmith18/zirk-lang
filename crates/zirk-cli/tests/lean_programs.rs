@@ -117,13 +117,13 @@ stdout.println(Greeter("Ada").hello());
     workspace.zirk("app", &["build", "--release"]);
     let program = program(&workspace.0.join("app"), "app");
     let bytes = std::fs::read(&program).unwrap();
-    for (text, expected) in [
-        ("inner ", true),
-        ("marker-function", false),
-        ("marker-class", false),
-        ("marker-method", false),
-    ] {
-        assert_eq!(holds(&bytes, text), expected, "{text}");
+    assert!(holds(&bytes, "inner "));
+    // Only the linker of macOS takes parts out of one object. The others take
+    // or leave whole sections, and the library has one for all its functions.
+    if cfg!(target_os = "macos") {
+        for text in ["marker-function", "marker-class", "marker-method"] {
+            assert!(!holds(&bytes, text), "{text}");
+        }
     }
     assert_eq!(output_of(&program), "inner Ada\nhello Ada\n");
 }
