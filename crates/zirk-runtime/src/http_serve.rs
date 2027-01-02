@@ -294,9 +294,12 @@ fn hold_little_memory() {
             fn mi_option_set(option: libc::c_int, value: libc::c_long);
         }
         const PURGE_DELAY: libc::c_int = 15;
-        // SAFETY: the library of this program's allocator has the function, and
-        // the option is a number of milliseconds.
-        unsafe { mi_option_set(PURGE_DELAY, 1) };
+        // Who sets the variable of the allocator knows better.
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            // SAFETY: the library of this program's allocator has the function,
+            // and the option is a number of milliseconds.
+            unsafe { mi_option_set(PURGE_DELAY, 1) };
+        }
     }
 }
 
