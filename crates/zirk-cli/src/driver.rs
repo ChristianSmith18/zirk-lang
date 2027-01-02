@@ -477,8 +477,11 @@ fn finish(
     for package in &mut portable_packages {
         package.module.observes_liveness = observes_liveness;
     }
-    let package_refs = portable_packages.iter().collect::<Vec<_>>();
-    if let Err(error) = wire_portable_package_imports(&mut ir, &package_refs) {
+    let written = functions_with_a_written_body(program, sources);
+    let linked = give_written_bodies(&mut ir, &mut portable_packages, &written).and_then(|()| {
+        wire_portable_package_imports(&mut ir, &portable_packages.iter().collect::<Vec<_>>())
+    });
+    if let Err(error) = linked {
         sink.emit(
             Diagnostic::error(
                 codes::PACKAGE_RESOLUTION,
@@ -1755,6 +1758,84 @@ fn portable_api_generic_prefixes(api: &crate::zpkg::PortableApi) -> Vec<String> 
     prefixes
 }
 
+/// The package and the name of each function whose body a decorator wrote.
+fn functions_with_a_written_body(
+    program: &zirk_ast::Program,
+    sources: &zirk_diagnostics::SourceMap,
+) -> Vec<(String, String)> {
+    (program.functions.iter())
+        .filter(|function| {
+            sources.file(function.body.span.file).is_written()
+                && !sources.file(function.span.file).is_written()
+        })
+        .filter_map(|function| {
+            let identity = sources.file(function.span.file).identity()?;
+            let name = zirk_ast::declared_name(&function.name.name);
+            Some((identity.package.clone(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// Makes every caller of these functions, also the ones inside of a compiled
+/// package, use the body that is in `module` and not the one of the package.
+fn give_written_bodies(
+    module: &mut zirk_ir::Module,
+    packages: &mut [PortablePackageLink],
+    written: &[(String, String)],
+) -> Result<(), String> {
+    for (package, name) in written {
+        let Some(link) = packages.iter_mut().find(|link| link.package == *package) else {
+            continue;
+        };
+        let Some(symbol) = link.exports.remove(name) else {
+            return Err(format!("package `{package}` does not export `{name}`"));
+        };
+        let own = symbol.strip_prefix("zk_").unwrap_or(&symbol).to_owned();
+        let qualified = zirk_sema::isolation::qualified_name(package, name);
+        let used = match module.functions.iter().any(|item| item.name == qualified) {
+            true => qualified,
+            false => name.clone(),
+        };
+        rename_symbols(module, &BTreeMap::from([(used, own.clone())]))?;
+        let Some(position) = (link.module.functions.iter()).position(|item| item.name == own)
+        else {
+            return Err(format!("package `{package}` has no function `{name}`"));
+        };
+        let replaced = link.module.functions.remove(position);
+        let params = (replaced.params.iter())
+            .filter_map(|slot| replaced.slot(*slot).map(|slot| slot.ty))
+            .collect();
+        rename_symbols(&mut link.module, &BTreeMap::from([(own, symbol.clone())]))?;
+        link.module.externs.push(zirk_ir::ExternFn {
+            name: symbol,
+            params,
+            return_type: replaced.return_type,
+        });
+    }
+    Ok(())
+}
+
+fn rename_symbols(
+    module: &mut zirk_ir::Module,
+    symbols: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    // What a module says about its program is not part of its text.
+    let requester = module.requester.take();
+    let declared_permissions = module.declared_permissions.take();
+    let observes_liveness = module.observes_liveness;
+    let called_from_outside = module.called_from_outside.take();
+    let mut value = serde_json::to_value(&*module)
+        .map_err(|error| format!("could not rewrite the names of a package: {error}"))?;
+    crate::zpkg::rewrite_ir_symbol_values(&mut value, symbols);
+    *module = serde_json::from_value(value)
+        .map_err(|error| format!("could not decode the names of a package: {error}"))?;
+    module.requester = requester;
+    module.declared_permissions = declared_permissions;
+    module.observes_liveness = observes_liveness;
+    module.called_from_outside = called_from_outside;
+    Ok(())
+}
+
 pub(crate) fn wire_portable_package_imports(
     module: &mut zirk_ir::Module,
     packages: &[&PortablePackageLink],
@@ -1849,20 +1930,7 @@ pub(crate) fn wire_portable_package_imports(
     module
         .functions
         .retain(|function| !linked_functions.contains(&function.name));
-    // What a module says about its program is not part of its text.
-    let requester = module.requester.take();
-    let declared_permissions = module.declared_permissions.take();
-    let observes_liveness = module.observes_liveness;
-    let called_from_outside = module.called_from_outside.take();
-    let mut value = serde_json::to_value(&*module)
-        .map_err(|error| format!("could not rewrite portable package imports: {error}"))?;
-    crate::zpkg::rewrite_ir_symbol_values(&mut value, &rewrite);
-    *module = serde_json::from_value(value)
-        .map_err(|error| format!("could not decode rewritten package imports: {error}"))?;
-    module.requester = requester;
-    module.declared_permissions = declared_permissions;
-    module.observes_liveness = observes_liveness;
-    module.called_from_outside = called_from_outside;
+    rename_symbols(module, &rewrite)?;
     module.externs.extend(externs);
     Ok(())
 }

@@ -579,6 +579,40 @@ fn collect_pure_descriptor_classes<'a>(
     }
 }
 
+/// The name of a declaration, for the one that `file` uses.
+fn declared_name<'a>(
+    program: &'a Program,
+    file: zirk_diagnostics::FileId,
+    name: &'a str,
+) -> &'a str {
+    (program.imports.iter())
+        .filter(|import| import.span.file == file)
+        .flat_map(|import| &import.names)
+        .find(|import| import.bound_name().name == name)
+        .map_or(name, |import| import.name.name.as_str())
+}
+
+/// Whether `callee` is the case of an enum. Making one runs nothing.
+fn is_enum_case(program: &Program, file: zirk_diagnostics::FileId, callee: &Expr) -> bool {
+    fn declares(program: &Program, name: &str, case: &str) -> bool {
+        (program.enums.iter()).any(|declared| {
+            declared.name.name == name
+                && (declared.variants.iter()).any(|variant| variant.name.name == case)
+        }) || (program.modules.iter()).any(|module| declares(&module.body, name, case))
+    }
+    let Expr::Field(field) = callee else {
+        return false;
+    };
+    let Expr::Path(name) = field.object.as_ref() else {
+        return false;
+    };
+    declares(
+        program,
+        declared_name(program, file, &name.name),
+        &field.name.name,
+    )
+}
+
 fn is_pure_descriptor_class(program: &Program, name: &str) -> bool {
     let mut candidates = Vec::new();
     collect_pure_descriptor_classes(program, name, &mut HashSet::new(), &mut candidates);
@@ -626,7 +660,7 @@ fn scan_expression<'a>(
             };
             let safe_intrinsic = intrinsic_path.is_some_and(|name| {
                 let target_diagnostic = name.rsplit_once('.').is_some_and(|(_, operation)| {
-                    matches!(operation, "error" | "warning" | "note")
+                    matches!(operation, "error" | "warning" | "note" | "attach")
                 });
                 target_diagnostic
                     || safe_collection_intrinsic
@@ -668,14 +702,7 @@ fn scan_expression<'a>(
                                 );
                             }
                         } else {
-                            let imported_name = program
-                                .imports
-                                .iter()
-                                .filter(|import| import.span.file == file)
-                                .flat_map(|import| &import.names)
-                                .find(|import| import.bound_name().name == name.name)
-                                .map(|import| import.name.name.as_str())
-                                .unwrap_or(name.name.as_str());
+                            let imported_name = declared_name(program, file, &name.name);
                             if externs.contains(&(imported_name.to_owned(), file)) {
                                 issue_at_path(path, "extern/FFI call", call.span, output);
                             } else if matches!(name.name.as_str(), "Map" | "List")
@@ -724,6 +751,8 @@ fn scan_expression<'a>(
                         // The lambda body is scanned below. Its code target
                         // is statically fixed by this source expression.
                     }
+                    // What it holds is scanned below.
+                    callee if is_enum_case(program, file, callee) => {}
                     _ => issue_at_path(
                         path,
                         "indirect or dynamically dispatched call",

@@ -29,7 +29,7 @@ pub fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Compares text after canonical NFC normalization.
 pub fn equal(left: &str, right: &str) -> bool {
-    left == right || normalize(left, "NFC") == normalize(right, "NFC")
+    left == right || (!left.is_ascii() || !right.is_ascii()) && nfc(left) == nfc(right)
 }
 
 /// Byte offset of a grapheme index, including negative indexing.

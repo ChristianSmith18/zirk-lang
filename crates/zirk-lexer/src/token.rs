@@ -525,6 +525,8 @@ pub enum TokenKind {
     FatArrow,
     /// `#`, introducing a member marker such as `#override`.
     Hash,
+    /// `$`, which puts a value in a `code` block: `$(value)`.
+    Dollar,
     /// `@`, introducing a decorator application.
     At,
 
@@ -619,6 +621,7 @@ impl TokenKind {
             Arrow => "->",
             FatArrow => "=>",
             Hash => "#",
+            Dollar => "$",
             At => "@",
             _ => "",
         }

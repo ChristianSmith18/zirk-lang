@@ -639,11 +639,8 @@ fn render_api_parameters(
                     .as_deref()
                     .map(api_visibility)
                     .unwrap_or(""),
-                match parameter.promoted_mutability.as_deref() {
-                    Some("mutable") => "mut ",
-                    Some("strict") => "inmut::strict ",
-                    _ => "",
-                },
+                // `inmut` too: alone, it is what makes the parameter a field.
+                api_mutability(parameter.promoted_mutability.as_deref()),
                 if parameter.variadic { "..." } else { "" },
                 parameter.name,
                 if parameter.optional { "?" } else { "" },

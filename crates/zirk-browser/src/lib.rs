@@ -997,6 +997,7 @@ fn bundled_standard_sources(
             if matches!(
                 package,
                 "data"
+                    | "decorators"
                     | "environment"
                     | "fs"
                     | "http"
@@ -1070,6 +1071,7 @@ fn bundled_standard_sources(
                 ("transform", bundled_text("data/transform.zrk")),
             ],
         ),
+        ("decorators", bundled_text("decorators/package.zrk"), vec![]),
         (
             "environment",
             bundled_text("environment/package.zrk"),

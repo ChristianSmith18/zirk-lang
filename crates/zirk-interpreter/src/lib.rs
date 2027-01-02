@@ -26,7 +26,7 @@ mod compile_time;
 pub use compile_time::{
     CompileTimeBudget, CompileTimeExecution, CompileTimeExecutor, CompileTimeInput,
     CompileTimeIntrinsicEvent, CompileTimeLimits, CompileTimeRecordIdentity,
-    preflight_compile_time,
+    keep_only_reachable_bodies, preflight_compile_time,
 };
 
 /// Browser compatibility classification used by preflight and maintained as
@@ -646,6 +646,36 @@ impl Heap {
     }
 }
 
+/// The values of the block that a frame is running. Each one has a greater
+/// number than those before it, so they are already in order.
+#[derive(Debug, Clone, Default)]
+pub struct FrameValues(Vec<(ValueId, Value)>);
+
+impl FrameValues {
+    fn place(&self, id: ValueId) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |(id, _)| *id)
+    }
+
+    pub fn get(&self, id: &ValueId) -> Option<&Value> {
+        self.place(*id).ok().map(|place| &self.0[place].1)
+    }
+
+    pub fn insert(&mut self, id: ValueId, value: Value) {
+        if self.0.last().is_none_or(|(last, _)| *last < id) {
+            self.0.push((id, value));
+            return;
+        }
+        match self.place(id) {
+            Ok(place) => self.0[place].1 = value,
+            Err(place) => self.0.insert(place, (id, value)),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// One explicit interpreter call frame. Values never cross basic blocks; slots
 /// carry data across control-flow edges, matching the IR contract.
 #[derive(Debug, Clone)]
@@ -654,7 +684,7 @@ pub struct Frame {
     pub block: BlockId,
     pub instruction: usize,
     pub slots: Vec<Option<Value>>,
-    pub values: HashMap<ValueId, Value>,
+    pub values: FrameValues,
     pub closure_environment: Option<HeapId>,
     pub return_to: Option<ReturnDestination>,
 }
@@ -662,6 +692,21 @@ pub struct Frame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReturnDestination {
     pub caller_value: Option<ValueId>,
+}
+
+/// What a frame does next: an instruction, or how its block ends. `None` when
+/// the block does not exist.
+fn next_of<'a>(
+    module: &'a Module,
+    frame: &Frame,
+) -> Option<(Option<&'a zirk_ir::Instruction>, Option<Terminator>)> {
+    let block = module.functions[frame.function].block(frame.block)?;
+    let instruction = block.instructions.get(frame.instruction);
+    let end = match instruction {
+        Some(_) => None,
+        None => block.terminator.clone(),
+    };
+    Some((instruction, end))
 }
 
 /// A `Void`-typed instruction never produces a value, even if the lowering
@@ -1355,6 +1400,8 @@ const MAX_PROGRESS_DISPLAYS: usize = 64;
 /// arena and all frames, so no state can leak into another browser run.
 pub struct Interpreter<'module> {
     module: Cow<'module, Module>,
+    /// The place of each function, by its name.
+    functions: HashMap<String, usize>,
     limits: InterpreterLimits,
     heap: Heap,
     compile_time_profile: bool,
@@ -1436,8 +1483,13 @@ impl<'module> Interpreter<'module> {
             message: format!("invalid interpreter limits: {error:?}"),
             span: None,
         })?;
+        let mut functions = HashMap::with_capacity(module.functions.len());
+        for (index, function) in module.functions.iter().enumerate() {
+            functions.entry(function.name.clone()).or_insert(index);
+        }
         Ok(Self {
             module,
+            functions,
             limits,
             heap: Heap::default(),
             compile_time_profile: false,
@@ -2090,12 +2142,7 @@ impl<'module> Interpreter<'module> {
         if host.is_cancelled() {
             return ExecutionResult::LimitFailure(LimitFailure::Cancelled);
         }
-        let Some(function) = self
-            .module
-            .functions
-            .iter()
-            .position(|function| function.name == name)
-        else {
+        let Some(function) = self.functions.get(name).copied() else {
             return self.internal(format!("verified module has no function `{name}`"), None);
         };
         if self.module.functions[function].params.len() != arguments.len() {
@@ -2199,17 +2246,16 @@ impl<'module> Interpreter<'module> {
             self.executed_steps += 1;
             slice_steps += 1;
             let frame_index = self.frames.len() - 1;
-            let (instruction, terminator) = {
-                let frame = &self.frames[frame_index];
-                let function = &self.module.functions[frame.function];
-                let Some(block) = function.block(frame.block) else {
-                    return self.internal("frame references a missing basic block", None);
-                };
-                if let Some(instruction) = block.instructions.get(frame.instruction) {
-                    (Some(instruction.clone()), None)
-                } else {
-                    (None, block.terminator.clone())
-                }
+            let frame = &self.frames[frame_index];
+            // An instruction is copied only when the module is of this value.
+            let next = match &self.module {
+                Cow::Borrowed(module) => next_of(module, frame)
+                    .map(|(instruction, end)| (instruction.map(Cow::Borrowed), end)),
+                Cow::Owned(module) => next_of(module, frame)
+                    .map(|(instruction, end)| (instruction.cloned().map(Cow::Owned), end)),
+            };
+            let Some((instruction, terminator)) = next else {
+                return self.internal("frame references a missing basic block", None);
             };
 
             if let Some(instruction) = instruction {
@@ -2851,7 +2897,7 @@ impl<'module> Interpreter<'module> {
             block: entry.entry,
             instruction: 0,
             slots,
-            values: HashMap::new(),
+            values: FrameValues::default(),
             closure_environment: None,
             return_to,
         });
@@ -2866,16 +2912,11 @@ impl<'module> Interpreter<'module> {
         frame_index: usize,
         result: Option<ValueId>,
     ) -> Result<(), ExecutionFault> {
-        let function = self
-            .module
-            .functions
-            .iter()
-            .position(|function| function.name == callee)
-            .ok_or_else(|| {
-                ExecutionFault::Internal(format!(
-                    "dispatch table references unavailable interpreted function {callee:?}"
-                ))
-            })?;
+        let function = self.functions.get(callee).copied().ok_or_else(|| {
+            ExecutionFault::Internal(format!(
+                "dispatch table references unavailable interpreted function {callee:?}"
+            ))
+        })?;
         let mut arguments = Vec::with_capacity(args.len() + 1);
         arguments.push(receiver);
         arguments.extend(
@@ -3033,7 +3074,9 @@ impl<'module> Interpreter<'module> {
         &self,
         value: &Value,
         active: &mut HashSet<HeapId>,
+        copy: &mut compile_time::ValueCopy,
     ) -> Option<CompileTimeInput> {
+        copy.take(value, &self.heap)?;
         match value {
             Value::Heap(id) => {
                 if !active.insert(*id) {
@@ -3045,7 +3088,7 @@ impl<'module> Interpreter<'module> {
                     }
                     HeapEntry::Array(values) | HeapEntry::List(values) => values
                         .iter()
-                        .map(|value| self.snapshot_compile_time_value(value, active))
+                        .map(|value| self.snapshot_compile_time_value(value, active, copy))
                         .collect::<Option<Vec<_>>>()
                         .map(CompileTimeInput::Sequence),
                     HeapEntry::Tuple { layout, fields } => {
@@ -3067,7 +3110,7 @@ impl<'module> Interpreter<'module> {
                                 .iter()
                                 .zip(fields)
                                 .map(|(field, value)| {
-                                    self.snapshot_compile_time_value(value, active)
+                                    self.snapshot_compile_time_value(value, active, copy)
                                         .map(|value| (field.name.clone(), value))
                                 })
                                 .collect::<Option<Vec<_>>>()
@@ -3079,11 +3122,19 @@ impl<'module> Interpreter<'module> {
                                 })
                         }
                     }
-                    HeapEntry::Enum { fields, .. } => fields
+                    HeapEntry::Enum {
+                        variant, fields, ..
+                    } => fields
                         .iter()
-                        .map(|value| self.snapshot_compile_time_value(value, active))
+                        .map(|value| self.snapshot_compile_time_value(value, active, copy))
                         .collect::<Option<Vec<_>>>()
-                        .map(CompileTimeInput::Record),
+                        .map(|fields| match copy.with_cases {
+                            true => CompileTimeInput::Variant {
+                                index: *variant,
+                                fields,
+                            },
+                            false => CompileTimeInput::Record(fields),
+                        }),
                     HeapEntry::Object { layout, fields, .. } => {
                         let layout_id = *layout;
                         let layout = self.module.objects.get(layout_id as usize)?;
@@ -3103,7 +3154,7 @@ impl<'module> Interpreter<'module> {
                                 .iter()
                                 .zip(fields)
                                 .map(|(field, value)| {
-                                    self.snapshot_compile_time_value(value, active)
+                                    self.snapshot_compile_time_value(value, active, copy)
                                         .map(|value| (field.name.clone(), value))
                                 })
                                 .collect::<Option<Vec<_>>>()
@@ -3117,18 +3168,18 @@ impl<'module> Interpreter<'module> {
                     }
                     HeapEntry::DynamicObject { properties, .. } => properties
                         .iter()
-                        .map(|(_, value)| self.snapshot_compile_time_value(value, active))
+                        .map(|(_, value)| self.snapshot_compile_time_value(value, active, copy))
                         .collect::<Option<Vec<_>>>()
                         .map(CompileTimeInput::Record),
                     HeapEntry::DynamicValue { value, .. } => {
-                        self.snapshot_compile_time_value(value, active)
+                        self.snapshot_compile_time_value(value, active, copy)
                     }
                     _ => None,
                 };
                 active.remove(id);
                 result
             }
-            Value::Nullable(Some(value)) => self.snapshot_compile_time_value(value, active),
+            Value::Nullable(Some(value)) => self.snapshot_compile_time_value(value, active, copy),
             Value::Int(_)
             | Value::Float { .. }
             | Value::Decimal(_)
@@ -3848,7 +3899,11 @@ impl<'module> Interpreter<'module> {
                     for argument in &arguments {
                         let mut active = HashSet::new();
                         let snapshot = self
-                            .snapshot_compile_time_value(argument, &mut active)
+                            .snapshot_compile_time_value(
+                                argument,
+                                &mut active,
+ &mut compile_time::ValueCopy::new(self.limits.heap_bytes, operation == "target.attach"),
+                            )
                             .ok_or_else(|| {
                                 ExecutionFault::Internal(format!(
                                     "compile-time intrinsic `{callee}` received a value that cannot be detached from the invocation arena"
@@ -3868,11 +3923,7 @@ impl<'module> Interpreter<'module> {
                         .execute_browser_intrinsic(callee, &arguments, instruction.ty)
                         .map(Some);
                 }
-                let function = self
-                    .module
-                    .functions
-                    .iter()
-                    .position(|function| function.name == *callee)
+                let function = self.functions.get(callee).copied()
                     .ok_or_else(|| {
                         ExecutionFault::Internal(format!(
                             "Call references unavailable interpreted function {callee:?}"
@@ -4007,7 +4058,7 @@ impl<'module> Interpreter<'module> {
                             "contract operation property references a non-closure".into(),
                         )),
                     };
-                    let function = self.module.functions.iter().position(|function| function.name == target)
+                    let function = self.functions.get(&target).copied()
                         .ok_or_else(|| ExecutionFault::Internal(format!(
                             "callable references unavailable interpreted function {target:?}"
                         )))?;
@@ -4060,11 +4111,7 @@ impl<'module> Interpreter<'module> {
                         "indirect call reads a heap value that is not callable".into(),
                     ));
                 };
-                let function = self
-                    .module
-                    .functions
-                    .iter()
-                    .position(|function| function.name == *target)
+                let function = self.functions.get(target).copied()
                     .ok_or_else(|| {
                         ExecutionFault::Internal(format!(
                             "callable references unavailable interpreted function {target:?}"
@@ -6933,6 +6980,18 @@ impl<'module> Interpreter<'module> {
     ) -> Result<Option<(HttpHostRequest, u32, u32)>, ExecutionFault> {
         use zirk_ir::InstKind;
 
+        // Every instruction asks this, and almost none is one of these.
+        if !matches!(
+            kind,
+            InstKind::HttpHead { .. }
+                | InstKind::HttpQuery { .. }
+                | InstKind::HttpQueryWithContentType { .. }
+                | InstKind::HttpPost { .. }
+                | InstKind::HttpPostJson { .. }
+                | InstKind::HttpPostBytes { .. }
+        ) {
+            return Ok(None);
+        }
         let mut request = HttpHostRequest {
             id: 0,
             method: String::new(),

@@ -1,26 +1,37 @@
 //! Project-scoped persistence for validated compile-time decorator events.
 //!
-//! The cache stores only detached compiler intrinsic events. It never stores
-//! interpreter heap handles, diagnostics, compiler state, or runtime values.
+//! The cache stores detached compiler intrinsic events, and of each `program`
+//! block its lowered code and its result. It never stores interpreter heap
+//! handles, diagnostics, or runtime values.
+//!
+//! What is read here acts in the name of the package that wrote it. The
+//! identity of the project therefore has to contain something that only this
+//! user knows. It is the key of what authenticates each file, and is never
+//! written: a folder that came from somewhere else is then never read.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sha2_of_processor::{Digest as _, Sha256 as FastSha256};
 use zirk_diagnostics::{SourceMap, Span};
 use zirk_interpreter::{
     CompileTimeInput, CompileTimeIntrinsicEvent, CompileTimeRecordIdentity, Value,
 };
-use zirk_ir::{FloatWidth, IntWidth};
+use zirk_ir::{FloatWidth, IntWidth, Module};
 
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-2";
 const AGGREGATE_VALUE_SCHEMA: &[u8] = b"zirk-decorator-aggregate\0v1";
-const MAX_CACHE_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// The length of what starts a file of kept work.
+const TAG_LENGTH: usize = 64;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn aggregate_schema_id() -> &'static str {
@@ -144,6 +155,8 @@ impl CanonicalAggregateValue {
                     .map(Self::from_input)
                     .collect::<Option<Vec<_>>>()?,
             ),
+            // Only what a decorator attaches keeps the case of an enum.
+            CompileTimeInput::Variant { .. } => return None,
             CompileTimeInput::TypedRecord {
                 type_name, fields, ..
             } => {
@@ -340,6 +353,10 @@ pub(crate) struct DecoratorExpansionCache {
     root: PathBuf,
     project_identity: String,
     pending: BTreeMap<String, (String, Vec<CachedEvent>)>,
+    /// What is kept as it is: its bytes, by slot and key.
+    pending_work: BTreeMap<String, (String, Vec<u8>)>,
+    /// Lowered code that is being read while something else is done.
+    early: BTreeMap<String, JoinHandle<Option<ReadCode>>>,
     stats: DecoratorCacheStats,
 }
 
@@ -349,6 +366,8 @@ impl DecoratorExpansionCache {
             root: root.into(),
             project_identity: project_identity.into(),
             pending: BTreeMap::new(),
+            pending_work: BTreeMap::new(),
+            early: BTreeMap::new(),
             stats: DecoratorCacheStats::default(),
         }
     }
@@ -392,10 +411,9 @@ impl DecoratorExpansionCache {
         };
         if document.schema != CACHE_SCHEMA_VERSION
             || document.api != CACHE_API_VERSION
-            || document.project != self.project_identity
             || document.slot != slot
             || document.key != key
-            || document.checksum != digest(&encoded_events)
+            || !self.is_ours(&document.checksum, slot, key, &encoded_events)
         {
             self.stats.misses += 1;
             self.stats.invalidated_entries += 1;
@@ -433,6 +451,95 @@ impl DecoratorExpansionCache {
         self.pending.insert(slot, (key, events));
     }
 
+    /// What `keep` left for this slot, if it was for the same key.
+    pub(crate) fn kept<T: serde::de::DeserializeOwned>(&self, slot: &str, key: &str) -> Option<T> {
+        let bytes = read_work(&self.work_path(slot))?;
+        serde_json::from_slice(self.content_of(&bytes, slot, key)?).ok()
+    }
+
+    /// Starts to read the lowered code of a slot, which takes a while. Whether
+    /// it is the one that is wanted is known only later, in `kept_code`.
+    pub(crate) fn read_code_early(&mut self, slot: &str) {
+        let path = self.work_path(slot);
+        let reading = std::thread::Builder::new().spawn(move || {
+            let bytes = read_work(&path)?;
+            let module = serde_json::from_slice(bytes.get(TAG_LENGTH..)?).ok()?;
+            Some((bytes, module))
+        });
+        if let Ok(reading) = reading {
+            self.early.insert(slot.to_owned(), reading);
+        }
+    }
+
+    pub(crate) fn kept_code(&mut self, slot: &str, key: &str) -> Option<Module> {
+        let Some(reading) = self.early.remove(slot) else {
+            return self.kept(slot, key);
+        };
+        let (bytes, module) = reading.join().ok()??;
+        self.content_of(&bytes, slot, key).map(|_| module)
+    }
+
+    /// What `bytes` has, if it was kept here with that key.
+    fn content_of<'a>(&self, bytes: &'a [u8], slot: &str, key: &str) -> Option<&'a [u8]> {
+        let (tag, content) = bytes.split_at_checked(TAG_LENGTH)?;
+        self.is_ours(std::str::from_utf8(tag).ok()?, slot, key, content)
+            .then_some(content)
+    }
+
+    /// Keeps a value until something else is kept in the same slot.
+    pub(crate) fn keep(&mut self, slot: &str, key: &str, value: &impl Serialize) {
+        if let Ok(bytes) = serde_json::to_vec(value) {
+            (self.pending_work).insert(slot.to_owned(), (key.to_owned(), bytes));
+        }
+    }
+
+    /// The result of a block, which has no handles of the interpreter.
+    pub(crate) fn kept_values(&self, slot: &str, key: &str) -> Option<Vec<CompileTimeInput>> {
+        let values = self.kept::<Vec<CachedInput>>(slot, key)?;
+        values.iter().map(CachedInput::decode).collect()
+    }
+
+    pub(crate) fn keep_values(&mut self, slot: &str, key: &str, values: &[CompileTimeInput]) {
+        let values = values.iter().map(CachedInput::encode);
+        if let Some(values) = values.collect::<Option<Vec<_>>>() {
+            self.keep(slot, key, &values);
+        }
+    }
+
+    /// What only who knows the identity of the project can write for a content.
+    fn tag(&self, slot: &str, key: &str, content: &[u8]) -> String {
+        let tag = self.authenticated(slot, key, content).finalize();
+        (tag.into_bytes().iter().map(|byte| format!("{byte:02x}"))).collect()
+    }
+
+    fn is_ours(&self, tag: &str, slot: &str, key: &str, content: &[u8]) -> bool {
+        let bytes = (0..tag.len()).step_by(2).map(|at| {
+            let pair = tag.get(at..at + 2)?;
+            u8::from_str_radix(pair, 16).ok()
+        });
+        bytes.collect::<Option<Vec<_>>>().is_some_and(|tag| {
+            let of_content = self.authenticated(slot, key, content);
+            of_content.verify_slice(&tag).is_ok()
+        })
+    }
+
+    fn authenticated(&self, slot: &str, key: &str, content: &[u8]) -> Hmac<Sha256> {
+        let mut tag = Hmac::<Sha256>::new_from_slice(self.project_identity.as_bytes())
+            .expect("a key of any length is accepted");
+        // The content can be of some megabytes.
+        let content = FastSha256::digest(content);
+        for part in [slot.as_bytes(), key.as_bytes(), content.as_slice()] {
+            tag.update(&(part.len() as u64).to_le_bytes());
+            tag.update(part);
+        }
+        tag
+    }
+
+    fn work_path(&self, slot: &str) -> PathBuf {
+        self.root
+            .join(format!("{}.work", slot_from_parts(&[slot.to_owned()])))
+    }
+
     pub(crate) fn note_execution(&mut self) {
         self.stats.executions += 1;
     }
@@ -455,16 +562,19 @@ impl DecoratorExpansionCache {
             let document = CacheDocument {
                 schema: CACHE_SCHEMA_VERSION,
                 api: CACHE_API_VERSION.into(),
-                project: self.project_identity.clone(),
                 slot: slot.clone(),
                 key: key.clone(),
-                checksum: digest(&encoded_events),
+                checksum: self.tag(slot, key, &encoded_events),
                 events: events.clone(),
             };
             let Ok(bytes) = serde_json::to_vec(&document) else {
                 continue;
             };
             let _ = atomic_write(&self.root, &self.entry_path(slot), &bytes);
+        }
+        for (slot, (key, content)) in &self.pending_work {
+            let bytes = [self.tag(slot, key, content).as_bytes(), content].concat();
+            let _ = atomic_write(&self.root, &self.work_path(slot), &bytes);
         }
     }
 
@@ -473,13 +583,21 @@ impl DecoratorExpansionCache {
     }
 }
 
+/// The bytes of a file, and the code in them.
+type ReadCode = (Vec<u8>, Module);
+
+fn read_work(path: &Path) -> Option<Vec<u8>> {
+    let is_small = fs::metadata(path).ok()?.len() <= MAX_CACHE_ENTRY_BYTES;
+    is_small.then(|| fs::read(path).ok())?
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheDocument {
     schema: u32,
     api: String,
-    project: String,
     slot: String,
     key: String,
+    /// Made with the identity of the project, which is never written.
     checksum: String,
     events: Vec<CachedEvent>,
 }
@@ -505,6 +623,10 @@ enum CachedInput {
     String(String),
     Sequence(Vec<CachedInput>),
     Record(Vec<CachedInput>),
+    Variant {
+        index: u32,
+        fields: Vec<CachedInput>,
+    },
     TypedRecord {
         identity_kind: String,
         identity: u32,
@@ -602,6 +724,10 @@ impl CachedInput {
                     .map(Self::encode)
                     .collect::<Option<Vec<_>>>()?,
             ),
+            CompileTimeInput::Variant { index, fields } => Self::Variant {
+                index: *index,
+                fields: fields.iter().map(Self::encode).collect::<Option<_>>()?,
+            },
             CompileTimeInput::TypedRecord {
                 identity,
                 type_name,
@@ -673,6 +799,10 @@ impl CachedInput {
                     .map(Self::decode)
                     .collect::<Option<Vec<_>>>()?,
             ),
+            Self::Variant { index, fields } => CompileTimeInput::Variant {
+                index: *index,
+                fields: fields.iter().map(Self::decode).collect::<Option<_>>()?,
+            },
             Self::TypedRecord {
                 identity_kind,
                 identity,
@@ -760,6 +890,30 @@ pub(crate) fn key_from_parts(parts: &[String]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A key of values that are hashed as they are written.
+#[derive(Default)]
+pub(crate) struct KeyOf(FastSha256);
+
+impl KeyOf {
+    /// Adds a value. Returns `None` when it cannot be written.
+    pub(crate) fn add(&mut self, value: &impl Serialize) -> Option<()> {
+        // At once: a value is written in pieces of a few bytes.
+        self.0.update(serde_json::to_vec(value).ok()?);
+        // No JSON has this byte, so two values are never the same as one.
+        self.0.update([0]);
+        Some(())
+    }
+
+    pub(crate) fn add_values(&mut self, values: &[CompileTimeInput]) -> Option<()> {
+        let values = values.iter().map(CachedInput::encode);
+        self.add(&values.collect::<Option<Vec<_>>>()?)
+    }
+
+    pub(crate) fn finish(self) -> String {
+        (self.0.finalize().iter().map(|byte| format!("{byte:02x}"))).collect()
+    }
+}
+
 pub(crate) fn slot_from_parts(parts: &[String]) -> String {
     key_from_parts(parts)
 }
@@ -776,7 +930,8 @@ fn atomic_write(root: &Path, destination: &Path, bytes: &[u8]) -> std::io::Resul
         .create_new(true)
         .open(&temporary)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    // It does not wait for the disk: what a loss of power cuts is not accepted
+    // later, and is made again.
     drop(file);
     match fs::rename(&temporary, destination) {
         Ok(()) => Ok(()),
@@ -975,6 +1130,35 @@ mod tests {
         assert!(cache.read("slot", "key", &sources).is_none());
         assert_eq!(cache.stats().misses, 1);
         assert_eq!(cache.stats().invalidated_entries, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn kept_work_is_only_read_by_its_project_and_for_its_key() {
+        let root = temp_path("work");
+        let mut cache = DecoratorExpansionCache::new(&root, "the key of a");
+        cache.keep("code", "one", &vec![1, 2]);
+        let values = [CompileTimeInput::String("text".into())];
+        cache.keep_values("result", "one", &values);
+        cache.commit();
+
+        let cache = DecoratorExpansionCache::new(&root, "the key of a");
+        assert_eq!(cache.kept::<Vec<i32>>("code", "one"), Some(vec![1, 2]));
+        assert_eq!(cache.kept_values("result", "one"), Some(values.to_vec()));
+        assert_eq!(cache.kept::<Vec<i32>>("code", "two"), None);
+        let other = DecoratorExpansionCache::new(&root, "the key of b");
+        assert_eq!(other.kept::<Vec<i32>>("code", "one"), None);
+
+        // Neither the key of the project nor a changed content is accepted.
+        let path = cache.work_path("code");
+        let mut written = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&written).contains("the key of a"));
+        *written.last_mut().unwrap() = b'}';
+        fs::write(&path, &written).unwrap();
+        assert_eq!(cache.kept::<Vec<i32>>("code", "one"), None);
+        // One slot is not another.
+        fs::copy(cache.work_path("result"), &path).unwrap();
+        assert_eq!(cache.kept::<Vec<String>>("code", "one"), None);
         let _ = fs::remove_dir_all(root);
     }
 

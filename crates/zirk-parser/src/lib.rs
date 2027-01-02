@@ -25,6 +25,21 @@ mod parser;
 pub use net_namespace::expand_std_net_namespace;
 pub use parser::{Renames, parse, parse_renaming};
 
+/// Starts the names that only the compiler writes about `code` blocks. A name
+/// that has it is an error anywhere but in `std.decorators`.
+pub const OF_CODE_BLOCKS: &str = "__zirk_code_";
+
+/// How the text of a `code` block writes the `$` of a name that was changed to
+/// keep two packages apart, since source code cannot have it.
+pub const WRITTEN_DOLLAR: &str = "__zirk_code_dollar__";
+
+/// The method of `Code` of `std.decorators` that a `code` block calls.
+pub const WRITTEN_CODE: &str = "__zirk_code_written";
+
+/// The number of the file of a `code` block, until the block is lowered. Its
+/// place is one letter long, and no one can write this number in one letter.
+pub const WRITTEN_FILE: i128 = 2_053_731_947;
+
 /// Diagnostic codes of the parser.
 pub mod codes {
     use zirk_diagnostics::Code;
@@ -75,4 +90,6 @@ pub mod codes {
     pub const INVALID_DECORATOR_TARGET: Code = Code::new("E0320");
     /// A decorator declaration or application has malformed syntax.
     pub const MALFORMED_DECORATOR: Code = Code::new("E0321");
+    /// A `code` block in a file that does not import `Code`.
+    pub const CODE_WITHOUT_IMPORT: Code = Code::new("E0322");
 }

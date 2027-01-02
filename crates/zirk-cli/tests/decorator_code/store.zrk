@@ -1,0 +1,8 @@
+share class NotFound implements Throwable {
+    construct() { }
+    message(): String { return "no"; }
+    code(): String { return "NO"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+share class Store { mut name: String = "item"; construct() { } }

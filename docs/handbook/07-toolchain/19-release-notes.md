@@ -156,6 +156,10 @@ Commands and permissions:
 
 ### Added
 
+- A decorator keeps values with `target.attach`, and its `program` block reads the
+  ones of the whole program and writes code with `code { .. }`. A framework can
+  make its routes or its injection without the compiler knowing it. The types
+  are in `std.decorators`, which a program loads only when it is used.
 - `zirk watch` runs a program and starts it again on every change (macOS and
   Linux). On macOS, an HTTP server receives the changes that only affect how it
   answers without starting again, and keeps what it holds in memory.

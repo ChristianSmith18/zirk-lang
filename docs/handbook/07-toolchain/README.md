@@ -14,4 +14,4 @@ implemented subset from the target architecture.
 
 ---
 
-**Previous:** [← Security and Permissions](../06-metaprogramming/09-security-and-permissions.md) · **Next:** [ Compiler Pipeline](01-compiler-pipeline.md)
+**Previous:** [← Writing Code For The Program](../06-metaprogramming/10-writing-code.md) · **Next:** [ Compiler Pipeline](01-compiler-pipeline.md)

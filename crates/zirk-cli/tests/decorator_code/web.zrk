@@ -1,0 +1,142 @@
+
+import { Code, Program, CallableInfo, ClassInfo } from std.decorators;
+import { HTTPRequest, HTTPResponse, HTTPRouter, HTTPRouteParameters, HTTPMethod } from std.http;
+
+// A small framework made only with the base.
+
+class Prefix { construct(inmut path: String) { } }
+class Route { construct(inmut method: String, inmut path: String) { } }
+class Service { construct() { } }
+
+share fn dec Controller(path: String) {
+    class(target) { match target.transform { Inspect(context) => { target.attach(Prefix(path)); } _ => { } } }
+
+    program(program) {
+        mut prefixes = Map<String, String>();
+        for found in program.attached<Prefix>() { prefixes.set(found.target.id, found.value.path); }
+        mut classes = Map<String, ClassInfo>();
+        for class_info in program.classes() { classes.set(class_info.id, class_info); }
+        mut made = Map<String, Code>();
+        mut steps = List<Code>();
+        mut handlers = List<Code>();
+        for found in program.attached<Route>() {
+            inmut prefix = prefixes.get(found.target.class_id);
+            inmut callable = found.target.callable;
+            if prefix == null || callable == null {
+                program.error(
+                    found.id,
+                    "`@Get` needs a class with `@Controller`",
+                    "",
+                    "add `@Controller(\"/path\")` to the class",
+                );
+                continue;
+            }
+            inmut owner = instance(
+                program,
+                classes,
+                made,
+                steps,
+                found.target.class_id,
+                found.id,
+                0,
+            );
+            if owner == null { continue; }
+            handlers.add(handler(found.value, prefix, owner, callable));
+        }
+        program.write_body("routes", code {
+            inmut router = HTTPRouter();
+            $(steps)
+            $(handlers)
+            return router;
+        });
+    }
+}
+
+share fn dec Get(path: String) {
+    method(target) { match target.transform { Inspect(context) => { target.attach(Route("GET", path)); } _ => { } } }
+}
+
+share fn dec Injectable() {
+    class(target) { match target.transform { Inspect(context) => { target.attach(Service()); } _ => { } } }
+}
+
+// The variable that has the only object of a class, with what it needs first.
+fn instance(
+    program: Program,
+    classes: Map<String, ClassInfo>,
+    made: Map<String, Code>,
+    steps: List<Code>,
+    id: String,
+    at: String,
+    depth: Int32,
+): Code? {
+    inmut ready = made.get(id);
+    if ready != null { return ready; }
+    inmut class_info = classes.get(id);
+    if class_info == null || depth > 50 {
+        program.error(at, "a class that this one needs cannot be created");
+        return null;
+    }
+    mut arguments = List<Code>();
+    for constructor in class_info.constructors {
+        for parameter in constructor.parameters {
+            inmut needed = instance(
+                program,
+                classes,
+                made,
+                steps,
+                parameter.type_id,
+                parameter.id,
+                depth + 1,
+            );
+            if needed == null { return null; }
+            arguments.add(needed);
+        }
+    }
+    inmut name = program.new_name("object");
+    steps.add(code { inmut $(name) = $(class_info.reference)($(Code.list(arguments))); });
+    made.set(id, name);
+    return name;
+}
+
+fn handler(route: Route, prefix: String, owner: Code, callable: CallableInfo): Code {
+    mut reads = List<Code>();
+    mut values = List<Code>();
+    for parameter in callable.parameters {
+        inmut name = Code.name("value_{parameter.position}");
+        values.add(name);
+        inmut chosen = parameter.default_value;
+        if chosen != null {
+            reads.add(code { inmut $(name) = parameters.get($(parameter.name)) ?? $(chosen); });
+        } else if parameter.type_name == "String" {
+            reads.add(code { inmut $(name) = parameters.get($(parameter.name)) ?? ""; });
+        } else {
+            reads.add(code {
+                mut $(name): $(parameter.type_code) = 0;
+                match $(parameter.type_code).parse(parameters.get($(parameter.name)) ?? "") {
+                    Ok(value) => { $(name) = value; }
+                    Error(_) => { return HTTPResponse.from_text(400, "Invalid " + $(parameter.name)); }
+                }
+            });
+        }
+    }
+    inmut call = code { $(owner).$(Code.name(callable.name))($(Code.list(values))) };
+    mut answer = code { return HTTPResponse.from_text(200, $(call).to_string()); };
+    if callable.errors.length > 0 {
+        mut catches = List<Code>();
+        for error in callable.errors {
+            catches.add(code { catch $(error.reference)(_) { return HTTPResponse.from_text(404, $(error.name)); } });
+        }
+        answer = code { try { $(answer) } $(catches) };
+    }
+    return code {
+        router.route(HTTPMethod.Get, $(prefix + route.path),
+            (request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {
+            $(reads)
+            $(answer)
+        });
+    };
+}
+
+// Written by `@Controller`.
+share fn routes(): HTTPRouter { return HTTPRouter(); }

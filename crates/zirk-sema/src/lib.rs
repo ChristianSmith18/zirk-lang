@@ -44,8 +44,9 @@ pub use checker::{
     ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, RouteObstacle,
     ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, admits_arity, check,
     check_declarations, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
-    check_for_decorator_expansion_with_globals_cancellable, check_to_lower, check_with_globals,
-    check_with_globals_cancellable, document_fields, flatten_intersection, present_call,
+    check_for_decorator_expansion_with_globals_cancellable, check_to_lower,
+    check_to_run_at_compile_time, check_with_globals, check_with_globals_cancellable,
+    class_identity, document_fields, flatten_intersection, is_data_class, present_call,
     substitute_alias_type_ref,
 };
 pub use constant_value::{CanonicalConst, ConstValue};

@@ -947,7 +947,7 @@ fn token_gap(
         Comma | Semicolon | RParen | RBracket | Dot | QuestionDot | ColonColon
     ) || matches!(
         previous,
-        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At | DotDotDot
+        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | Dollar | At | DotDotDot
     ) {
         return "";
     }

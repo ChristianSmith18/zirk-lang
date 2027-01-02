@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod code_block;
+
 use crate::codes;
 use zirk_ast::*;
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span};
@@ -46,6 +48,7 @@ pub fn parse_renaming(
     }
     let mut parser = Parser::new(source, &tokens, sink);
     parser.renames = Some(renames);
+    parser.refuse_names_of_code_blocks();
     parser.parse_program()
 }
 
@@ -165,6 +168,8 @@ struct Parser<'a> {
     decorator_syntax_spans: Vec<Span>,
     json_requests: Vec<Ident>,
     named_calls: Vec<Ident>,
+    /// Where the word of each `code` block is.
+    code_blocks: Vec<Span>,
     /// The names that this file gives to `std.data::transform` and to the
     /// functions of it that read a class.
     readers: Readers,
@@ -221,6 +226,7 @@ impl<'a> Parser<'a> {
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
             named_calls: Vec::new(),
+            code_blocks: Vec::new(),
             readers: Readers::default(),
             depth: 0,
             pending_gt: None,
@@ -970,6 +976,22 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // The body of an inline module has no imports of its own to look at.
+        if let (Some(&block), Some(_)) = (self.code_blocks.first(), self.renames)
+            && !imports
+                .iter()
+                .flat_map(|import| &import.names)
+                .any(|name| name.bound_name().name == "Code")
+            && !classes.iter().any(|class| class.name.name == "Code")
+        {
+            self.error(
+                codes::CODE_WITHOUT_IMPORT,
+                block,
+                "a `code` block needs `Code`",
+                "the block gives a `Code`, and this file does not import it",
+                Some("write `import { Code } from std.decorators;`".into()),
+            );
+        }
         let end = self.peek_span();
         Program {
             package,
@@ -1124,6 +1146,7 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::LBrace, "before decorator target blocks");
         let mut targets = Vec::new();
+        let mut program = None;
         while !matches!(self.peek(), TokenKind::RBrace) && !self.at_eof() {
             let target_start = self.peek_span();
             let target_name = match self.peek() {
@@ -1138,7 +1161,7 @@ impl<'a> Parser<'a> {
                         "expected a decorator target block",
                         format!("found {}", self.peek().description()),
                         Some(
-                            "use `class`, `attribute`, `function`, `method`, or `parameter`".into(),
+                            "use `class`, `attribute`, `function`, `method`, `parameter`, or `program`".into(),
                         ),
                     );
                     self.synchronize_decorator_target();
@@ -1150,7 +1173,9 @@ impl<'a> Parser<'a> {
             let binding = self.expect_identifier("as the decorator target binding");
             self.expect(&TokenKind::RParen, "to close the decorator target binding");
             let previous_scope = self.decorator_scope.clone();
-            if let Some(binding) = &binding {
+            if let Some(binding) = &binding
+                && target_name != "program"
+            {
                 self.decorator_scope = Some(DecoratorScope {
                     binding: binding.name.clone(),
                     repeatable,
@@ -1167,6 +1192,20 @@ impl<'a> Parser<'a> {
                 .tokens
                 .get(self.pos.saturating_sub(1))
                 .map_or(body.span, |token| token.span);
+            if target_name == "program" {
+                if program.is_some() {
+                    self.invalid_decorator_target(
+                        target_start.to(end),
+                        "a decorator has one `program` block at most",
+                    );
+                }
+                program = binding.map(|binding| DecoratorProgramBlock {
+                    binding,
+                    body,
+                    span: target_start.to(end),
+                });
+                continue;
+            }
             let kind = match target_name.as_str() {
                 "class" => Some(DecoratorTargetKind::Class),
                 "attribute" => Some(DecoratorTargetKind::Attribute),
@@ -1206,6 +1245,7 @@ impl<'a> Parser<'a> {
             dependencies,
             families,
             targets,
+            program,
             span: start.to(full_end),
         })
     }
@@ -2704,7 +2744,9 @@ impl<'a> Parser<'a> {
                 None
             };
 
-            let end = default.as_ref().map_or(ty.span, |d| d.span());
+            // The last token, because the span of a value in parentheses does
+            // not have them.
+            let end = (default.as_ref()).map_or(ty.span, |_| self.tokens[self.pos - 1].span);
             if let Some(previous) = variadic_at.filter(|_| variadic || default.is_none()) {
                 self.error(
                     codes::VARIADIC_NOT_LAST,
@@ -6255,6 +6297,7 @@ impl<'a> Parser<'a> {
                     let expr = sub.parse_expr()?;
                     self.json_requests.append(&mut sub.json_requests);
                     self.named_calls.append(&mut sub.named_calls);
+                    self.code_blocks.append(&mut sub.code_blocks);
                     if !sub.at_eof() {
                         let extra = sub.peek_span();
                         self.error(
@@ -6405,6 +6448,7 @@ impl<'a> Parser<'a> {
                     span: span.to(end),
                 }))
             }
+            TokenKind::Identifier(_) if self.code_block_ahead() => self.parse_code_block(),
             TokenKind::Identifier(name) => {
                 self.pos += 1;
                 self.parse_after_ident(Ident::new(name, span))
@@ -6807,6 +6851,7 @@ impl<'a> Parser<'a> {
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
             named_calls: Vec::new(),
+            code_blocks: Vec::new(),
             readers: Readers::default(),
             depth: self.depth,
             pending_gt: None,

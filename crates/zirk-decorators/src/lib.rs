@@ -13,6 +13,8 @@ mod field_initializers;
 mod framework_metadata;
 mod member_decorators;
 mod needed;
+mod program_blocks;
+mod program_info;
 mod together;
 mod wrapper_body;
 mod wrapper_spans;
@@ -28,6 +30,7 @@ pub use framework_metadata::{
     framework_metadata_schema_record_type, parse_route_validator, resolve_provider_graph,
     resolve_provider_graph_with_overlay,
 };
+pub use needed::leave_out_unused;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -210,6 +213,9 @@ impl GeneratedValidationRule {
     }
 }
 
+/// How the names of [`parameter_rules_name`] start.
+const PARAMETER_RULES: &str = "__zirk_internal_decorator_rules_";
+
 /// The name of the function that only runs the rules of the parameters of the
 /// route handler `handler`, the one at `span` of `all`, which are the functions
 /// of the program or the methods of its class. A route with steps around the
@@ -226,7 +232,7 @@ pub fn parameter_rules_name<'a>(
         .filter(|(name, _)| *name == handler)
         .take_while(|(_, one)| *one != span)
         .count();
-    format!("__zirk_internal_rules_{handler}_{before}")
+    format!("{PARAMETER_RULES}{handler}_{before}")
 }
 
 /// The handlers of the routes, in a program with steps around a call. The
@@ -610,7 +616,9 @@ fn wrapper_literal_size(expression: &Expr) -> usize {
 
 fn input_node_count(input: &CompileTimeInput) -> Option<usize> {
     let children = match input {
-        CompileTimeInput::Sequence(values) | CompileTimeInput::Record(values) => values.as_slice(),
+        CompileTimeInput::Sequence(values)
+        | CompileTimeInput::Record(values)
+        | CompileTimeInput::Variant { fields: values, .. } => values.as_slice(),
         CompileTimeInput::TypedRecord { fields, .. } => {
             let mut count = 1usize;
             for (_, value) in fields {
@@ -629,7 +637,9 @@ fn input_byte_count(input: &CompileTimeInput) -> Option<usize> {
     match input {
         CompileTimeInput::Value(_) => Some(GENERATED_SCALAR_BYTES),
         CompileTimeInput::String(value) => value.len().checked_add(GENERATED_NODE_OVERHEAD_BYTES),
-        CompileTimeInput::Sequence(values) | CompileTimeInput::Record(values) => values
+        CompileTimeInput::Sequence(values)
+        | CompileTimeInput::Record(values)
+        | CompileTimeInput::Variant { fields: values, .. } => values
             .iter()
             .try_fold(GENERATED_NODE_OVERHEAD_BYTES, |bytes, value| {
                 bytes.checked_add(input_byte_count(value)?)
@@ -671,6 +681,9 @@ pub struct ExpansionResult {
     /// The parameter that each statement with rules checks. Those statements
     /// are before the ones that were written in the body.
     pub rules_of_parameters: Vec<Span>,
+    /// The declarations that `program` blocks used. Their bodies were checked
+    /// with the block.
+    pub used_by_blocks: Vec<Span>,
 }
 
 /// Source identity retained for a verified compile-time helper dependency.
@@ -798,15 +811,11 @@ fn execute_cached_application(
     slot: String,
     key: String,
 ) -> CompileTimeExecution {
-    let Some(cache) = cache.as_mut() else {
+    let Some(cache) = cache.as_mut().filter(|_| !slot.is_empty()) else {
         return prepared.execute_application_with_intrinsics_cancellable(cancellation);
     };
     if let Some(intrinsics) = cache.read(&slot, &key, sources) {
-        return CompileTimeExecution {
-            result: ExecutionResult::Completed { value: None },
-            detached_result: None,
-            intrinsics,
-        };
+        return CompileTimeExecution::kept(intrinsics);
     }
     let execution = prepared.execute_application_with_intrinsics_cancellable(cancellation);
     if matches!(execution.result, ExecutionResult::Completed { .. }) {
@@ -818,16 +827,18 @@ fn execute_cached_application(
 }
 
 fn decorator_cache_slot(
-    group: &zirk_sema::DecoratorApplicationGroup,
+    sources: &SourceMap,
+    application: &zirk_sema::ResolvedDecoratorApplication,
     phase: &str,
     cache: &cache::DecoratorExpansionCache,
 ) -> String {
     cache::slot_from_parts(&[
-        "zirk-decorator-cache-slot-v1".to_owned(),
+        "zirk-decorator-cache-slot-v2".to_owned(),
         cache.project_identity().to_owned(),
-        group.decorator_name.clone(),
-        format!("{:?}", group.target_kind),
-        group.target_name.clone(),
+        application.decorator_name.clone(),
+        format!("{:?}", application.target_kind),
+        application.target_name.clone(),
+        source_name(sources, application.target_span).to_owned(),
         phase.to_owned(),
     ])
 }
@@ -1205,7 +1216,7 @@ pub fn lower_compile_time_callable_with_budget(
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 ) -> Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>> {
-    let module = Arc::new(zirk_ir::lower(program, checked));
+    let module = Arc::new(program_blocks::lower_with_code(program, checked));
     prepare_compile_time_callable(module, checked, entry.into(), limits, budget)
 }
 
@@ -1217,7 +1228,7 @@ fn prepare_compile_time_callable(
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 ) -> Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>> {
-    let helper_dependencies = compile_time_helper_dependencies(&module, &entry)?;
+    let helper_dependencies = compile_time_helper_dependencies(&ModuleCalls::new(&module), &entry)?;
     let executor = CompileTimeExecutor::new_with_budget(module, entry.clone(), limits, budget)?;
     Ok(PreparedCompileTimeCallable {
         executor,
@@ -1236,6 +1247,7 @@ fn prepare_compile_time_callables(
     limits: CompileTimeLimits,
     budget: &CompileTimeBudget,
 ) -> Vec<Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>>> {
+    let calls = ModuleCalls::new(module);
     entries
         .iter()
         .zip(CompileTimeExecutor::for_entries(
@@ -1243,7 +1255,7 @@ fn prepare_compile_time_callables(
         ))
         .map(|(entry, executor)| {
             Ok(PreparedCompileTimeCallable {
-                helper_dependencies: compile_time_helper_dependencies(module, entry)?,
+                helper_dependencies: compile_time_helper_dependencies(&calls, entry)?,
                 executor: executor?,
                 entry: entry.clone(),
                 application_metadata: None,
@@ -2284,7 +2296,9 @@ fn rewrite_compile_time_diagnostics(
                 let operation = decorator_intrinsic_path(&call.callee).and_then(|path| {
                     let target_operation = path
                         .strip_prefix(&format!("{target_binding}."))
-                        .filter(|operation| matches!(*operation, "error" | "warning" | "note"))
+                        .filter(|operation| {
+                            matches!(*operation, "error" | "warning" | "note" | "attach")
+                        })
                         .map(|operation| format!("target.{operation}"));
                     let payload_operation = payload_binding.and_then(|binding| {
                         path.strip_prefix(&format!("{binding}."))
@@ -2322,8 +2336,9 @@ fn rewrite_compile_time_diagnostics(
                     target_operation.or(payload_operation)
                 });
                 if let Some(operation) = operation {
-                    let is_diagnostic = operation.starts_with("target.");
-                    if (is_diagnostic && call.args.len() != 1)
+                    let is_about_target = operation.starts_with("target.");
+                    let is_diagnostic = is_about_target && operation != "target.attach";
+                    if (is_about_target && call.args.len() != 1)
                         || (matches!(
                             operation.as_str(),
                             "builder.add_method"
@@ -2350,7 +2365,7 @@ fn rewrite_compile_time_diagnostics(
                     {
                         return Err(format!(
                             "`{operation}` requires positional, non-spread arguments{}",
-                            if is_diagnostic {
+                            if is_about_target {
                                 " and one argument"
                             } else {
                                 ""
@@ -4559,26 +4574,24 @@ fn mutability_name(mutability: Mutability) -> &'static str {
     }
 }
 
-fn compile_time_helper_dependencies(
-    module: &zirk_ir::Module,
-    entry: &str,
-) -> Result<Vec<CompileTimeFunctionIdentity>, Vec<CapabilityFailure>> {
-    let functions = module
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(index, function)| (function.name.as_str(), index))
-        .collect::<std::collections::HashMap<_, _>>();
-    let Some(&entry_index) = functions.get(entry) else {
-        return Err(vec![CapabilityFailure {
-            code: "ZCT002".into(),
-            message: format!("compile-time entry function `{entry}` does not exist"),
-            span: None,
-        }]);
-    };
-    let mut closure_targets = std::collections::HashMap::<u32, HashSet<&str>>::new();
-    for function in &module.functions {
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+/// Which functions of a module each of them calls. It is the same for every
+/// entry of the module, so it is read once.
+struct ModuleCalls<'a> {
+    module: &'a zirk_ir::Module,
+    functions: std::collections::HashMap<&'a str, usize>,
+    called: Vec<Vec<usize>>,
+}
+
+impl<'a> ModuleCalls<'a> {
+    fn new(module: &'a zirk_ir::Module) -> Self {
+        let functions = (module.functions.iter().enumerate())
+            .map(|(index, function)| (function.name.as_str(), index))
+            .collect::<std::collections::HashMap<_, _>>();
+        let instructions = |function: &'a zirk_ir::Function| {
+            (function.blocks.iter()).flat_map(|block| &block.instructions)
+        };
+        let mut closure_targets = std::collections::HashMap::<u32, HashSet<&str>>::new();
+        for instruction in module.functions.iter().flat_map(instructions) {
             if let zirk_ir::InstKind::MakeClosure { id, target, .. } = &instruction.kind {
                 closure_targets
                     .entry(*id)
@@ -4586,37 +4599,46 @@ fn compile_time_helper_dependencies(
                     .insert(target.as_str());
             }
         }
+        let called = |function| {
+            instructions(function)
+                .filter_map(|instruction| match &instruction.kind {
+                    zirk_ir::InstKind::Call { callee, .. } => Some(callee.as_str()),
+                    zirk_ir::InstKind::CallClosure { id, .. } => closure_targets
+                        .get(id)
+                        .filter(|targets| targets.len() == 1)
+                        .and_then(|targets| targets.iter().next().copied()),
+                    _ => None,
+                })
+                .filter_map(|name| functions.get(name).copied())
+                .collect()
+        };
+        Self {
+            module,
+            called: module.functions.iter().map(called).collect(),
+            functions,
+        }
     }
+}
+
+fn compile_time_helper_dependencies(
+    calls: &ModuleCalls<'_>,
+    entry: &str,
+) -> Result<Vec<CompileTimeFunctionIdentity>, Vec<CapabilityFailure>> {
+    let module = calls.module;
+    let Some(&entry_index) = calls.functions.get(entry) else {
+        return Err(vec![CapabilityFailure {
+            code: "ZCT002".into(),
+            message: format!("compile-time entry function `{entry}` does not exist"),
+            span: None,
+        }]);
+    };
     let mut reachable = HashSet::new();
     let mut pending = vec![entry_index];
     while let Some(index) = pending.pop() {
         if !reachable.insert(index) {
             continue;
         }
-        for instruction in module.functions[index]
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-        {
-            match &instruction.kind {
-                zirk_ir::InstKind::Call { callee, .. } => {
-                    if let Some(&target) = functions.get(callee.as_str()) {
-                        pending.push(target);
-                    }
-                }
-                zirk_ir::InstKind::CallClosure { id, .. } => {
-                    if let Some(target) = closure_targets
-                        .get(id)
-                        .filter(|targets| targets.len() == 1)
-                        .and_then(|targets| targets.iter().next())
-                        && let Some(&target_index) = functions.get(*target)
-                    {
-                        pending.push(target_index);
-                    }
-                }
-                _ => {}
-            }
-        }
+        pending.extend(&calls.called[index]);
     }
     let mut dependencies = reachable
         .into_iter()
@@ -4827,6 +4849,7 @@ fn expand_inner_with_limits_and_cache(
         &mut generated_application_shapes,
         &mut generated_application_trace,
         &mut origins,
+        &mut program_blocks::Attachments::default(),
         &mut cache,
         leave_bodies,
         sink,
@@ -4846,6 +4869,7 @@ fn expand_inner_round(
     generated_application_shapes: &mut HashSet<String>,
     generated_application_trace: &mut Vec<String>,
     origins: &mut Vec<ExpansionOrigin>,
+    attachments: &mut program_blocks::Attachments,
     cache: &mut Option<cache::DecoratorExpansionCache>,
     leave_bodies: bool,
     sink: &mut DiagnosticSink,
@@ -4854,7 +4878,7 @@ fn expand_inner_round(
         return None;
     }
     if program.decorator_syntax_spans.is_empty() && program.decorator_declarations.is_empty() {
-        let checked = match &cancellation {
+        let mut checked = match &cancellation {
             _ if leave_bodies => check_declarations(
                 sources,
                 program,
@@ -4884,10 +4908,7 @@ fn expand_inner_round(
             cache.commit();
         }
         return Some(ExpansionResult {
-            program: checked
-                .expanded_program
-                .clone()
-                .unwrap_or_else(|| program.clone()),
+            program: (checked.expanded_program.take()).unwrap_or_else(|| program.clone()),
             checked,
             resolved: CheckedProgram::default(),
             cache_stats,
@@ -4896,6 +4917,7 @@ fn expand_inner_round(
             used_by_decorators: Vec::new(),
             fields_with_rules: Vec::new(),
             rules_of_parameters: Vec::new(),
+            used_by_blocks: Vec::new(),
         });
     }
 
@@ -4911,7 +4933,7 @@ fn expand_inner_round(
             globals,
             true,
             // Whether a decorator is pure depends on the bodies it uses.
-            used_by_decorators.clone(),
+            needed::used_by_applications(program),
             cancellation.clone(),
             sink,
         )?,
@@ -4973,6 +4995,7 @@ fn expand_inner_round(
     let mut staged_registry_entries = Vec::new();
     let mut staged_field_initializers = Vec::new();
     let mut staged_data_options = Vec::new();
+    let mut staged_attachments = Vec::new();
     let mut staged_framework_metadata = Vec::new();
     let mut staged_generated_applications = Vec::new();
     let mut staged_generated_validators = Vec::new();
@@ -4981,6 +5004,8 @@ fn expand_inner_round(
         sources,
         program,
         &resolved,
+        globals,
+        cache.as_mut().map(|cache| (cache, expansion_budget.rounds)),
         &cancellation,
         compile_time_budget,
     )?;
@@ -5369,6 +5394,10 @@ fn expand_inner_round(
                             .first()
                             .map(|application| application.application_span)
                             .unwrap_or(group.target_span);
+                        let known = prepared_together.take_known(group, None, phase);
+                        let execution = if let Some(intrinsics) = known {
+                            CompileTimeExecution::kept(intrinsics)
+                        } else {
                         let prepared = prepared_together
                             .take(group, None, phase)
                             .map_or_else(
@@ -5412,7 +5441,7 @@ fn expand_inner_round(
                             || (String::new(), String::new()),
                             |cache| {
                                 (
-                                    decorator_cache_slot(group, phase, cache),
+                                    prepared_together.slot(group, None, phase).unwrap_or_default(),
                                     decorator_cache_key(
                                         sources, program, globals, group, target, phase, &prepared,
                                         cache,
@@ -5421,8 +5450,13 @@ fn expand_inner_round(
                             },
                         );
                         let execution = execute_cached_application(
-                            &prepared, token, sources, cache, cache_slot, cache_key,
+                            &prepared, token, sources, cache, cache_slot, cache_key.clone(),
                         );
+                            if matches!(execution.result, ExecutionResult::Completed { .. }) {
+                                prepared_together.has_result(group, None, phase, cache_key);
+                            }
+                            execution
+                        };
                         if is_cancelled(&cancellation) {
                             return None;
                         }
@@ -5484,6 +5518,7 @@ fn expand_inner_round(
                             &mut staged_generated_applications,
                             &mut staged_generated_validators,
                             &mut staged_data_options,
+                            &mut staged_attachments,
                         ) {
                             sink.emit(diagnostic);
                             unsupported = true;
@@ -5493,6 +5528,10 @@ fn expand_inner_round(
                             if is_cancelled(&cancellation) {
                                 return None;
                             }
+                            let known = prepared_together.take_known(group, Some(application), phase);
+                            let execution = if let Some(intrinsics) = known {
+                                CompileTimeExecution::kept(intrinsics)
+                            } else {
                             let prepared = prepared_together
                                 .take(group, Some(application), phase)
                                 .map_or_else(
@@ -5538,7 +5577,7 @@ fn expand_inner_round(
                                 || (String::new(), String::new()),
                                 |cache| {
                                     (
-                                        decorator_cache_slot(group, phase, cache),
+                                        prepared_together.slot(group, Some(application), phase).unwrap_or_default(),
                                         decorator_cache_key(
                                             sources, program, globals, group, target, phase,
                                             &prepared, cache,
@@ -5552,8 +5591,13 @@ fn expand_inner_round(
                                 sources,
                                 cache,
                                 cache_slot,
-                                cache_key,
+                                cache_key.clone(),
                             );
+                                if matches!(execution.result, ExecutionResult::Completed { .. }) {
+                                    prepared_together.has_result(group, Some(application), phase, cache_key);
+                                }
+                                execution
+                            };
                             if is_cancelled(&cancellation) {
                                 return None;
                             }
@@ -5612,6 +5656,7 @@ fn expand_inner_round(
                                 &mut staged_generated_applications,
                                 &mut staged_generated_validators,
                                 &mut staged_data_options,
+                                &mut staged_attachments,
                             ) {
                                 sink.emit(diagnostic);
                                 unsupported = true;
@@ -5645,6 +5690,9 @@ fn expand_inner_round(
     if unsupported {
         return None;
     }
+    if let Some(cache) = cache {
+        prepared_together.keep(cache, expansion_budget.rounds);
+    }
     if is_cancelled(&cancellation) {
         return None;
     }
@@ -5656,6 +5704,7 @@ fn expand_inner_round(
     }
 
     member_decorators::assign_routes_to_methods(sources, program, &mut staged_framework_metadata);
+    attachments.add(sources, program, &resolved, staged_attachments);
     let mut erased = program.clone();
     clear_program_decorator_applications(&mut erased);
     if !aggregate_registry_entries(
@@ -5685,6 +5734,12 @@ fn expand_inner_round(
     if !field_initializers::apply(sources, &mut erased, staged_field_initializers, sink) {
         return None;
     }
+    attachments.guard(
+        (staged_generated_wrappers
+            .iter()
+            .map(|wrapper| wrapper.target_span))
+        .chain((staged_generated_validators.iter()).map(|validator| validator.target_span)),
+    );
     if !apply_staged_generated_wrappers(sources, &mut erased, staged_generated_wrappers, sink)
         || sink.has_errors()
     {
@@ -5699,12 +5754,19 @@ fn expand_inner_round(
     let mut rules_of_parameters = Vec::new();
     let complete = (leave_bodies && !staged_generated_validators.is_empty())
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
+    let mut handlers = handlers_with_steps(&staged_framework_metadata);
+    let keep_rules = !handlers.is_empty();
+    let with_rules = (staged_generated_validators.iter())
+        .filter(|validator| validator.is_on_parameter())
+        .map(|validator| validator.target_span)
+        .collect::<HashSet<_>>();
+    handlers.extend(program_blocks::callables_with_rules(program, &with_rules));
     if !apply_staged_generated_validators(
         sources,
         &mut erased,
         complete.as_ref().unwrap_or(&resolved),
         staged_generated_validators,
-        &handlers_with_steps(&staged_framework_metadata),
+        &handlers,
         &mut rules_of_parameters,
         sink,
     ) || sink.has_errors()
@@ -5737,6 +5799,7 @@ fn expand_inner_round(
             generated_application_shapes,
             generated_application_trace,
             origins,
+            attachments,
             cache,
             leave_bodies,
             sink,
@@ -5786,8 +5849,23 @@ fn expand_inner_round(
         next.rules_of_parameters.append(&mut rules_of_parameters);
         return Some(next);
     }
+    let used_by_blocks = program_blocks::run(
+        sources,
+        program,
+        &mut erased,
+        globals,
+        attachments,
+        origins,
+        keep_rules,
+        &cancellation,
+        cache,
+        sink,
+    )?;
+    if sink.has_errors() {
+        return None;
+    }
     erase_program_decorators(&mut erased);
-    let checked = match &cancellation {
+    let mut checked = match &cancellation {
         _ if leave_bodies => check_declarations(
             sources,
             &erased,
@@ -5837,7 +5915,7 @@ fn expand_inner_round(
         cache.commit();
     }
     Some(ExpansionResult {
-        program: checked.expanded_program.clone().unwrap_or(erased),
+        program: checked.expanded_program.take().unwrap_or(erased),
         checked,
         resolved,
         cache_stats,
@@ -5846,6 +5924,7 @@ fn expand_inner_round(
         used_by_decorators,
         fields_with_rules,
         rules_of_parameters,
+        used_by_blocks,
     })
 }
 
@@ -8548,9 +8627,12 @@ fn find_nested_class_at_span(classes: &[ClassDecl], span: Span) -> Option<&Class
     })
 }
 
-fn collect_classes_by_span(classes: &[ClassDecl], output: &mut HashMap<Span, ClassDecl>) {
+fn collect_classes_by_span<'a>(
+    classes: &'a [ClassDecl],
+    output: &mut HashMap<Span, &'a ClassDecl>,
+) {
     for class in classes {
-        output.insert(class.span, class.clone());
+        output.insert(class.span, class);
         collect_classes_by_span(&class.nested, output);
     }
 }
@@ -8560,27 +8642,37 @@ fn collect_classes_by_span(classes: &[ClassDecl], output: &mut HashMap<Span, Cla
 /// flattened classes, so copy those validated declarations into the module
 /// tree before the final recheck and API lookup.
 fn synchronize_module_class_copies(program: &mut Program) {
-    fn sync(program: &mut Program, canonical: &HashMap<Span, ClassDecl>) {
-        for class in &mut program.classes {
-            if let Some(expanded) = canonical.get(&class.span) {
-                *class = expanded.clone();
+    fn sync(
+        modules: &mut [zirk_ast::ModuleDecl],
+        canonical: &HashMap<Span, &ClassDecl>,
+        of_modules: &HashMap<Span, ClassDecl>,
+    ) {
+        for module in modules.iter_mut() {
+            for class in &mut module.body.classes {
+                if let Some(expanded) = canonical.get(&class.span) {
+                    class.clone_from(expanded);
+                } else if let Some(first) = of_modules.get(&class.span) {
+                    class.clone_from(first);
+                }
             }
-        }
-        for module in &mut program.modules {
-            sync(&mut module.body, canonical);
+            sync(&mut module.body.modules, canonical, of_modules);
         }
     }
 
     let mut canonical = HashMap::new();
     collect_classes_by_span(&program.classes, &mut canonical);
-    for module in &program.modules {
-        for class in &module.body.classes {
-            canonical.entry(class.span).or_insert_with(|| class.clone());
+    // A program that is not flattened has them only in its modules.
+    let mut of_modules = HashMap::new();
+    for class in program
+        .modules
+        .iter()
+        .flat_map(|module| &module.body.classes)
+    {
+        if !canonical.contains_key(&class.span) {
+            (of_modules.entry(class.span)).or_insert_with(|| class.clone());
         }
     }
-    for module in &mut program.modules {
-        sync(&mut module.body, &canonical);
-    }
+    sync(&mut program.modules, &canonical, &of_modules);
 }
 
 fn find_class_at_span(program: &Program, span: Span) -> Option<&ClassDecl> {
@@ -10232,7 +10324,9 @@ fn add_parameter_rules(
             let all = (program.functions.iter()).map(|item| (item.name.name.as_str(), item.span));
             let name = parameter_rules_name(&function.name.name, *handler, all);
             let mut rules = function.clone();
-            rules.name = Ident::new(name, issues.place(at));
+            // Who can use the function is known by the file of its name.
+            let named = Span::in_file(handler.file, handler.start, handler.start);
+            rules.name = Ident::new(name, named);
             rules.params = plain(&function.params, issues, at);
             rules.return_type = Some(TypeRef::new("Void", at));
             rules.throws = throws;
@@ -13415,6 +13509,7 @@ fn compile_time_execution_diagnostic(
     staged_applications: &mut Vec<StagedDecoratorApplication>,
     staged_validators: &mut Vec<StagedGeneratedValidator>,
     staged_data_options: &mut Vec<data_options::StagedDataOption>,
+    staged_attachments: &mut Vec<program_blocks::StagedAttachment>,
 ) -> Option<Diagnostic> {
     if let Some(diagnostic) = compile_time_result_diagnostic(
         sources,
@@ -13630,6 +13725,22 @@ fn compile_time_execution_diagnostic(
                 "the compile-time operation was captured, but this coordinator does not yet materialize its typed delta",
                 Some("no generated output is committed until the typed delta is validated"),
             ));
+        }
+        if intrinsic.operation == "target.attach" {
+            match program_blocks::decode(
+                sources,
+                decorator_name,
+                target_kind,
+                target_span,
+                application_span,
+                &intrinsic,
+            ) {
+                Ok(attachment) => {
+                    staged_attachments.push(attachment);
+                    continue;
+                }
+                Err(diagnostic) => return Some(diagnostic),
+            }
         }
         let (severity, code) = match intrinsic.operation.as_str() {
             "target.error" => (Severity::Error, "E0498"),
@@ -15627,8 +15738,9 @@ mod tests {
         );
         let budget = default_compile_time_budget(CompileTimeLimits::default(), None)
             .unwrap_or_else(|_| panic!("the default limits are valid"));
-        let mut prepared = together::prepare(&mut sources, &program, &resolved, &None, &budget)
-            .expect("not cancelled");
+        let mut prepared =
+            together::prepare(&mut sources, &program, &resolved, &[], None, &None, &budget)
+                .expect("not cancelled");
         for group in &resolved.decorator_application_groups {
             let application = group.applications.first();
             assert!(prepared.take(group, application, "Inspect").is_some());
@@ -15650,8 +15762,9 @@ mod tests {
             assert!(!sink.has_errors());
             let budget = default_compile_time_budget(CompileTimeLimits::default(), None)
                 .unwrap_or_else(|_| panic!("the default limits are valid"));
-            let mut prepared = together::prepare(&mut sources, &program, &resolved, &None, &budget)
-                .expect("not cancelled");
+            let mut prepared =
+                together::prepare(&mut sources, &program, &resolved, &[], None, &None, &budget)
+                    .expect("not cancelled");
             resolved
                 .decorator_application_groups
                 .iter()
@@ -15672,8 +15785,62 @@ mod tests {
             prepare("@Named(\"a\") class A {}\n@Named(\"b\") class B {}\n@Named(\"c\") class C {}"),
             [Some(1), Some(1), Some(1)]
         );
-        // One alone is prepared by the caller.
-        assert_eq!(prepare("@Named(\"a\") class A {}"), [None]);
+        assert_eq!(prepare("@Named(\"a\") class A {}"), [Some(1)]);
+    }
+
+    #[test]
+    fn a_kept_result_is_for_the_same_decorator_the_same_helpers_and_the_same_names() {
+        let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            fn inner(): String { return \"id\"; }\n\
+            fn helper(): String { return inner(); }\n\
+            fn dec Named(extra: String) { class(target) {\n\
+                match target.transform {\n\
+                    Augment(builder) => { builder.add_member(MemberDescriptor(helper() + extra, \"Int32\", \"public\", \"immutable\", true)); }\n\
+                    _ => {}\n\
+                }\n\
+            } }\n\
+            @Named(\"1\") class A {}\n@Named(\"2\") class B {}\nfn other(): Int32 { return 1; }\n";
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("zirk-decorator-known-{unique}"));
+        let expand = |source: &str| {
+            let (mut sources, program, mut sink) = parsed(source);
+            let result = expand_with_project_cache(
+                &mut sources,
+                &program,
+                &[],
+                &directory,
+                "/test/known",
+                &mut sink,
+            )
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            let members = (result.program.classes.iter())
+                .filter(|class| ["A", "B"].contains(&class.name.name.as_str()))
+                .flat_map(|class| class.fields.iter().map(|field| field.name.name.clone()))
+                .collect::<Vec<_>>();
+            (members.join(" "), result.cache_stats.executions)
+        };
+        assert_eq!(expand(base), ("id1 id2".to_owned(), 2));
+        assert_eq!(expand(base), ("id1 id2".to_owned(), 0));
+        let changed = |from: &str, to: &str| expand(&base.replace(from, to));
+        assert_eq!(changed("return 1", "return 2"), ("id1 id2".to_owned(), 0));
+        assert_eq!(changed("\"1\"", "\"7\""), ("id7 id2".to_owned(), 1));
+        assert_eq!(changed("\"id\"", "\"no\""), ("no1 no2".to_owned(), 2));
+        assert_eq!(
+            changed("return inner()", "return \"own\""),
+            ("own1 own2".to_owned(), 2)
+        );
+        assert_eq!(expand(base), ("id1 id2".to_owned(), 2));
+        // Two with the same name do not take the place of each other.
+        let twice = base.replace(
+            "class B {}",
+            "class B {}\nmod inside { @Named(\"3\") class A {} }",
+        );
+        let _ = expand(&twice);
+        assert_eq!(expand(&twice).1, 0);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -15739,7 +15906,9 @@ mod tests {
             } }\n\
             @Generated class Alpha {}\n\
             @Generated class Bravo {}";
-        let changed = source.replace("class Alpha {}", "class Alpha{ }");
+        let changed = source.replace("class Alpha {}", "class Alpho {}");
+        // The same program, written in another way.
+        let spaced = source.replace("class Alpha {}", "class Alpha{ }");
         assert_eq!(source.len(), changed.len());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -15759,18 +15928,20 @@ mod tests {
         )
         .expect("cold expansion succeeds");
 
-        let (mut warm_sources, warm_program, mut warm_sink) = parsed(&changed);
-        let changed_result = expand_with_project_cache(
-            &mut warm_sources,
-            &warm_program,
-            &[],
-            &cache_directory,
-            "/test/project",
-            &mut warm_sink,
-        )
-        .expect("expansion after one same-length target edit succeeds");
-        assert!(changed_result.cache_stats.hits > 0);
-        assert!(changed_result.cache_stats.invalidated_entries > 0);
+        for (source, executions) in [(&spaced, 0), (&changed, 1)] {
+            let (mut warm_sources, warm_program, mut warm_sink) = parsed(source);
+            let warm = expand_with_project_cache(
+                &mut warm_sources,
+                &warm_program,
+                &[],
+                &cache_directory,
+                "/test/project",
+                &mut warm_sink,
+            )
+            .expect("expansion after one same-length target edit succeeds");
+            assert!(warm.cache_stats.hits > 0);
+            assert_eq!(warm.cache_stats.executions, executions);
+        }
 
         let _ = std::fs::remove_dir_all(cache_directory);
     }
