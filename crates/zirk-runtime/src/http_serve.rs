@@ -189,6 +189,32 @@ pub(crate) fn leave_handler_slot() {
     });
 }
 
+/// Some systems let a program open 256 or 1,024 files, sockets included, until it
+/// asks for more: too few for the connections of a server and its uploads.
+fn allow_open_files() {
+    #[cfg(unix)]
+    {
+        const ENOUGH: libc::rlim_t = 8192;
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let mut files = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: the call writes only the structure that it receives.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut files) } != 0
+                || files.rlim_cur >= ENOUGH
+            {
+                return;
+            }
+            files.rlim_cur = files.rlim_max.min(ENOUGH);
+            // SAFETY: the structure is valid. If the system refuses, the server
+            // goes on with the files that it had.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files) };
+        });
+    }
+}
+
 /// Admits and serves connections until the admission bound, a shutdown request
 /// or a listener that can no longer accept, then waits for the admitted ones.
 /// Returns how many requests were admitted; a connection that fails still
@@ -202,6 +228,11 @@ pub(crate) fn serve_listener<H>(
 where
     H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 {
+    allow_open_files();
+    let limits = &Limits {
+        server: limits.server.sharing(limits.max_handlers),
+        ..*limits
+    };
     let places = Arc::new(Semaphore::new(limits.max_handlers));
     let mut tasks = Vec::new();
     let budget = Budget::new(limits.max_accepted);

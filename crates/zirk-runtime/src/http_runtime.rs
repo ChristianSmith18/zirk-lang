@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 #[cfg(feature = "http3")]
@@ -36,6 +36,10 @@ use zirk_runtime_core::http_values::{
 };
 use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 
+use crate::http_sending::{
+    HTTP_UPLOAD_CHUNK_LIMIT, HttpUploadBody, UnfinishedUpload, UploadSent, declared_size,
+    response_within, send_body,
+};
 use crate::network_future::ConnectionPlace;
 use crate::network_transport::{
     NegotiatedHttpProtocol, NetworkTransportError, TcpStream, TlsClientStream, TlsServerStream,
@@ -71,6 +75,8 @@ pub enum HttpRuntimeError {
     TooManyParts,
     /// A body has a content coding that nothing here decodes.
     UnsupportedCoding,
+    /// The server is receiving all the uploads that it admits.
+    TooManyUploads,
     /// The bodies that a server has leave no room for another one.
     Overloaded,
     /// The certificate or the private key of a server cannot be used.
@@ -220,6 +226,8 @@ impl RequestDispatch {
         }
         let timeout = self.limits.handler_timeout;
         let answered = match deadline {
+            // Only the protocol side knows whose turn it is.
+            _ if request.pending.is_some() => self.run_handler(request, handler, timeout),
             HandlerDeadline::Watchdog => {
                 run_server_handler_with_deadline(request, handler, timeout)
             }
@@ -421,13 +429,21 @@ async fn await_handler_response(
     mut cancellation: RequestCancellationGuard,
     expired: &std::sync::atomic::AtomicBool,
     handler_timeout: Duration,
+    upload: Option<&crate::http_upload::Progress>,
 ) -> Option<HttpResponseValues> {
-    match tokio::time::timeout(handler_timeout, response_rx).await {
-        Ok(response) => {
+    let overdue = async {
+        match upload {
+            Some(upload) => upload.overdue(handler_timeout).await,
+            None => tokio::time::sleep(handler_timeout).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        response = response_rx => {
             cancellation.disarm();
             response.ok()
         }
-        Err(_) => {
+        () = overdue => {
             expired.store(true, std::sync::atomic::Ordering::Release);
             Some(handler_expired())
         }
@@ -1563,150 +1579,6 @@ fn append_vary_accept_encoding(headers: &mut Headers) -> Result<(), HttpRuntimeE
         .map_err(|_| HttpRuntimeError::Protocol)
 }
 
-const HTTP_UPLOAD_QUEUE_CAPACITY: usize = 1;
-pub(crate) const HTTP_UPLOAD_CHUNK_LIMIT: usize = 64 * 1024;
-
-/// Upload bytes cross from the Zirk owner task to a protocol driver through a
-/// bounded channel. This keeps both the language callback and managed values
-/// on their owner stack while the reactor only sees copied native bytes.
-pub(crate) struct HttpUploadBody {
-    receiver: tokio::sync::mpsc::Receiver<Bytes>,
-    complete: Arc<AtomicBool>,
-}
-
-/// The producer gave up before the end of its body, which a peer must not
-/// take for a complete one.
-#[derive(Debug)]
-pub(crate) struct UnfinishedUpload;
-
-impl std::fmt::Display for UnfinishedUpload {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("the request body ended before it was complete")
-    }
-}
-
-impl std::error::Error for UnfinishedUpload {}
-
-pub(crate) struct HttpUploadWriter {
-    owner: crate::task::TaskId,
-    sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
-    /// Set by [`Self::finish`] before the channel closes.
-    complete: Arc<AtomicBool>,
-    total: usize,
-}
-
-impl HttpUploadBody {
-    pub(crate) fn channel(owner: crate::task::TaskId) -> (HttpUploadWriter, Self) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(HTTP_UPLOAD_QUEUE_CAPACITY);
-        let complete = Arc::new(AtomicBool::new(false));
-        (
-            HttpUploadWriter {
-                owner,
-                sender: Some(sender),
-                complete: Arc::clone(&complete),
-                total: 0,
-            },
-            Self { receiver, complete },
-        )
-    }
-
-    #[cfg(feature = "http3")]
-    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>, UnfinishedUpload> {
-        let chunk = self.receiver.recv().await;
-        if chunk.is_none() && !self.complete.load(Ordering::Acquire) {
-            return Err(UnfinishedUpload);
-        }
-        Ok(chunk)
-    }
-}
-
-impl HttpUploadWriter {
-    /// Copies one chunk and parks the owner task until the protocol driver has
-    /// taken the previous chunk. The queue therefore retains at most 64 KiB.
-    pub(crate) fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), HttpRuntimeError> {
-        if crate::executor::current_task() != self.owner || self.sender.is_none() {
-            return Err(HttpRuntimeError::InvalidRequest);
-        }
-        if bytes.len() > HTTP_UPLOAD_CHUNK_LIMIT {
-            return Err(HttpRuntimeError::BodyTooLarge);
-        }
-        let total = self
-            .total
-            .checked_add(bytes.len())
-            .filter(|total| *total <= MAX_HTTP_BUFFERED_BODY_BYTES)
-            .ok_or(HttpRuntimeError::BodyTooLarge)?;
-        let sender = self.sender.as_ref().expect("active upload sender");
-        crate::network_future::block_on_current(sender.send(Bytes::copy_from_slice(bytes)))
-            .map_err(|error| match error {
-                crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-                crate::network_future::NetworkFutureError::CapacityExceeded => {
-                    HttpRuntimeError::Transport
-                }
-            })?
-            .map_err(|_| HttpRuntimeError::Cancelled)?;
-        self.total = total;
-        Ok(())
-    }
-
-    async fn write_chunk_async(&mut self, bytes: &[u8]) -> Result<(), HttpRuntimeError> {
-        if crate::executor::current_task() != self.owner || self.sender.is_none() {
-            return Err(HttpRuntimeError::InvalidRequest);
-        }
-        if bytes.len() > HTTP_UPLOAD_CHUNK_LIMIT {
-            return Err(HttpRuntimeError::BodyTooLarge);
-        }
-        let total = self
-            .total
-            .checked_add(bytes.len())
-            .filter(|total| *total <= MAX_HTTP_BUFFERED_BODY_BYTES)
-            .ok_or(HttpRuntimeError::BodyTooLarge)?;
-        self.sender
-            .as_ref()
-            .expect("active upload sender")
-            .send(Bytes::copy_from_slice(bytes))
-            .await
-            .map_err(|_| HttpRuntimeError::Cancelled)?;
-        self.total = total;
-        Ok(())
-    }
-
-    pub(crate) fn finish(&mut self) -> Result<(), HttpRuntimeError> {
-        if crate::executor::current_task() != self.owner || self.sender.is_none() {
-            return Err(HttpRuntimeError::InvalidRequest);
-        }
-        self.complete.store(true, Ordering::Release);
-        self.sender = None;
-        Ok(())
-    }
-}
-
-impl hyper::body::Body for HttpUploadBody {
-    type Data = Bytes;
-    type Error = UnfinishedUpload;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        match self.receiver.poll_recv(context) {
-            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
-            Poll::Ready(None) if self.complete.load(Ordering::Acquire) => Poll::Ready(None),
-            Poll::Ready(None) => Poll::Ready(Some(Err(UnfinishedUpload))),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.receiver.is_closed()
-            && self.receiver.is_empty()
-            && self.complete.load(Ordering::Acquire)
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        hyper::body::SizeHint::default()
-    }
-}
-
 impl HttpStreamingResponse {
     /// Wraps an already bounded response buffer in the same task-owned
     /// one-shot stream state used by live network bodies.
@@ -1891,6 +1763,8 @@ struct Http2RequestCommand {
     request: Request<HttpClientRequestBody>,
     accepted: AcceptEncoding,
     timeouts: HttpTimeouts,
+    /// The body that is still being sent, if any.
+    sent: Option<UploadSent>,
     response: tokio::sync::oneshot::Sender<Result<Http2ResponseData, HttpRuntimeError>>,
 }
 
@@ -1910,11 +1784,11 @@ async fn run_http2_request(
         let response = tokio::select! {
             biased;
             _ = response_tx.closed() => return Err(HttpRuntimeError::Cancelled),
-            response = tokio::time::timeout(
+            response = response_within(
+                command.sent.as_ref(),
                 command.timeouts.response_headers,
                 sender.send_request(command.request),
-            ) => response.map_err(|_| HttpRuntimeError::Timeout)?
-                .map_err(|_| HttpRuntimeError::Transport)?,
+            ) => response?.map_err(|_| HttpRuntimeError::Transport)?,
         };
         let (parts, body) = response.into_parts();
         let mut headers = Headers::new();
@@ -2160,6 +2034,7 @@ impl Http2RequestSender {
             request: outgoing,
             accepted,
             timeouts,
+            sent: None,
             response,
         };
         let result = crate::network_future::block_on_current(async {
@@ -2199,7 +2074,7 @@ impl Http2RequestSender {
         request: HttpRequestValues,
         grant: &EffectiveNetworkGrant,
         timeouts: HttpTimeouts,
-        mut producer: impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
+        producer: impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
     ) -> Result<HttpResponseValues, HttpRuntimeError> {
         if request.url.origin() != self.origin
             || timeouts.response_headers.is_zero()
@@ -2215,11 +2090,7 @@ impl Http2RequestSender {
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
         let accepted = AcceptEncoding::parse(&request.headers)
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        if request.headers.get("content-length").is_some()
-            || request.headers.get("transfer-encoding").is_some()
-        {
-            return Err(HttpRuntimeError::InvalidRequest);
-        }
+        let size = declared_size(&request.headers)?;
         grant
             .authorize_origin(&request.url.origin())
             .map_err(|error| match error {
@@ -2240,7 +2111,7 @@ impl Http2RequestSender {
             return Err(HttpRuntimeError::InvalidRequest);
         }
         let owner = crate::executor::current_task();
-        let (mut upload, body) = HttpUploadBody::channel(owner);
+        let (upload, body) = HttpUploadBody::channel(owner, size, timeouts.response_idle);
         let mut builder = Request::builder()
             .method(
                 hyper::Method::from_bytes(request.method_token.as_bytes())
@@ -2267,52 +2138,22 @@ impl Http2RequestSender {
             request: outgoing,
             accepted,
             timeouts,
+            sent: Some(upload.sent()),
             response: response_tx,
         };
-        let result = crate::network_future::block_on_current(async move {
+        let sent = upload.sent();
+        let result = {
             let exchange = async {
                 tokio::time::timeout(timeouts.response_headers, self.sender.send(command))
                     .await
                     .map_err(|_| HttpRuntimeError::Timeout)?
                     .map_err(|_| HttpRuntimeError::Transport)?;
-                tokio::time::timeout(timeouts.response_headers, response_rx)
-                    .await
-                    .map_err(|_| HttpRuntimeError::Timeout)?
+                sent.response_within(timeouts.response_headers, response_rx)
+                    .await?
                     .map_err(|_| HttpRuntimeError::Transport)?
             };
-            let upload_future = async {
-                loop {
-                    if crate::executor::current_task_cancel_requested() {
-                        return Err(HttpRuntimeError::Cancelled);
-                    }
-                    match producer()? {
-                        None => break,
-                        Some(chunk) if chunk.is_empty() => break,
-                        Some(chunk) => {
-                            if chunk.len() > HTTP_UPLOAD_CHUNK_LIMIT {
-                                return Err(HttpRuntimeError::BodyTooLarge);
-                            }
-                            tokio::time::timeout(
-                                timeouts.response_idle,
-                                upload.write_chunk_async(&chunk),
-                            )
-                            .await
-                            .map_err(|_| HttpRuntimeError::Timeout)??;
-                        }
-                    }
-                }
-                upload.finish()?;
-                Ok::<(), HttpRuntimeError>(())
-            };
-            let (response, ()) = tokio::try_join!(exchange, upload_future)?;
-            Ok::<_, HttpRuntimeError>(response)
-        })
-        .map_err(|error| match error {
-            crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-            crate::network_future::NetworkFutureError::CapacityExceeded => {
-                HttpRuntimeError::Transport
-            }
-        })??;
+            send_body(exchange, upload, producer)?
+        };
         let mut headers = Headers::new();
         for (name, value) in result.headers {
             headers
@@ -2821,7 +2662,7 @@ impl Http1ReusableConnection {
         request: HttpRequestValues,
         grant: &EffectiveNetworkGrant,
         timeouts: HttpTimeouts,
-        mut producer: impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
+        producer: impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
     ) -> Result<HttpResponseValues, HttpRuntimeError> {
         if request.url.origin() != self.origin
             || timeouts.response_headers.is_zero()
@@ -2837,11 +2678,7 @@ impl Http1ReusableConnection {
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
         let accepted = AcceptEncoding::parse(&request.headers)
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        if request.headers.get("content-length").is_some()
-            || request.headers.get("transfer-encoding").is_some()
-        {
-            return Err(HttpRuntimeError::InvalidRequest);
-        }
+        let size = declared_size(&request.headers)?;
         grant
             .authorize_origin(&request.url.origin())
             .map_err(|error| match error {
@@ -2862,7 +2699,7 @@ impl Http1ReusableConnection {
             return Err(HttpRuntimeError::InvalidRequest);
         }
         let owner = crate::executor::current_task();
-        let (mut upload, body) = HttpUploadBody::channel(owner);
+        let (upload, body) = HttpUploadBody::channel(owner, size, timeouts.response_idle);
         let mut builder = Request::builder()
             .method(
                 hyper::Method::from_bytes(request.method_token.as_bytes())
@@ -2897,38 +2734,17 @@ impl Http1ReusableConnection {
             .body(body.boxed_unsync())
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
         let sender = &mut self.sender;
-        let response = crate::network_future::block_on_current(async move {
-            let response_future = async {
-                tokio::time::timeout(timeouts.response_headers, sender.send_request(outgoing))
-                    .await
-                    .map_err(|_| HttpRuntimeError::Timeout)?
+        let sent = upload.sent();
+        let response = send_body(
+            async {
+                sent.response_within(timeouts.response_headers, sender.send_request(outgoing))
+                    .await?
                     .map_err(|_| HttpRuntimeError::Transport)
-            };
-            let upload_future = async {
-                loop {
-                    if crate::executor::current_task_cancel_requested() {
-                        return Err(HttpRuntimeError::Cancelled);
-                    }
-                    match producer()? {
-                        None => break,
-                        Some(chunk) if chunk.is_empty() => break,
-                        Some(chunk) => {
-                            if chunk.len() > HTTP_UPLOAD_CHUNK_LIMIT {
-                                return Err(HttpRuntimeError::BodyTooLarge);
-                            }
-                            tokio::time::timeout(
-                                timeouts.response_idle,
-                                upload.write_chunk_async(&chunk),
-                            )
-                            .await
-                            .map_err(|_| HttpRuntimeError::Timeout)??;
-                        }
-                    }
-                }
-                upload.finish()?;
-                Ok::<(), HttpRuntimeError>(())
-            };
-            let (response, ()) = tokio::try_join!(response_future, upload_future)?;
+            },
+            upload,
+            producer,
+        )?;
+        let response = crate::network_future::block_on_current(async move {
             let (parts, body) = response.into_parts();
             let status = HttpStatusCode::new(parts.status.as_u16())
                 .map_err(|_| HttpRuntimeError::Protocol)?;
@@ -3750,6 +3566,7 @@ impl HttpClientPool {
         timeouts: HttpTimeouts,
         producer: &mut impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
     ) -> Result<HttpResponseValues, HttpRuntimeError> {
+        let size = declared_size(&request.headers)?;
         if request.headers.get("user-agent").is_none() {
             request
                 .headers
@@ -3784,6 +3601,7 @@ impl HttpClientPool {
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
         let response = session.request_streaming(
             request,
+            size,
             grant,
             timeouts.response_headers,
             timeouts.response_idle,
@@ -3812,10 +3630,8 @@ impl HttpClientPool {
             .headers
             .validate_message_framing()
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        if request.headers.get("content-length").is_some()
-            || request.headers.get("transfer-encoding").is_some()
-            || !request.body.is_empty()
-        {
+        declared_size(&request.headers)?;
+        if !request.body.is_empty() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
         let origin = request.url.origin();
@@ -4158,7 +3974,18 @@ struct FramingGuardIo {
     validated: bool,
     /// Present when the connection may carry several requests.
     kept: Option<KeptFraming>,
+    lingering: Option<Lingering>,
 }
+
+/// The wait for what a peer still sends after the last answer. Closing with
+/// unread data resets the connection, and the peer could lose that answer.
+struct Lingering {
+    ends: tokio::time::Instant,
+    quiet: Pin<Box<tokio::time::Sleep>>,
+}
+
+const LONGEST_LINGER: Duration = Duration::from_secs(5);
+const LINGER_READS: usize = 16;
 
 /// Where each request of a kept connection ends. Bytes past that point are held
 /// back until they form a header block that passes the same checks as the
@@ -4194,6 +4021,7 @@ impl FramingGuardIo {
             offset: 0,
             validated: false,
             kept: None,
+            lingering: None,
         }
     }
 }
@@ -4322,6 +4150,9 @@ impl AsyncRead for FramingGuardIo {
                     // the block that is checked must start after them too.
                     let blank = leading_blank_lines(&self.probe);
                     self.probe.drain(..blank);
+                    if let Some(kept) = self.kept.as_ref().filter(|_| !self.probe.is_empty()) {
+                        kept.connection.begins();
+                    }
                     let end = self.probe.windows(4).position(|bytes| bytes == b"\r\n\r\n");
                     let block = end.map_or(self.probe.len(), |end| end + 4);
                     if block > zirk_runtime_core::http_values::MAX_HTTP_HEADER_BYTES {
@@ -4406,7 +4237,39 @@ impl AsyncWrite for FramingGuardIo {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        let lingering = match &mut this.lingering {
+            Some(lingering) => lingering,
+            None => {
+                std::task::ready!(Pin::new(&mut this.inner).poll_shutdown(cx))?;
+                let has_unread = this.kept.as_ref().is_some_and(|kept| {
+                    kept.left > 0 || kept.unframed.load(std::sync::atomic::Ordering::Acquire)
+                });
+                if !has_unread {
+                    return Poll::Ready(Ok(()));
+                }
+                this.lingering.insert(Lingering {
+                    ends: tokio::time::Instant::now() + LONGEST_LINGER,
+                    quiet: Box::pin(tokio::time::sleep(REFUSED_BODY_IDLE)),
+                })
+            }
+        };
+        // A peer that never stops leaves its turn to the others.
+        for _ in 0..LINGER_READS {
+            let mut raw = [const { std::mem::MaybeUninit::uninit() }; 8192];
+            let mut ignored = ReadBuf::uninit(&mut raw);
+            let now = tokio::time::Instant::now();
+            match Pin::new(&mut this.inner).poll_read(cx, &mut ignored) {
+                Poll::Ready(Ok(())) if !ignored.filled().is_empty() && now < lingering.ends => {
+                    let next = (now + REFUSED_BODY_IDLE).min(lingering.ends);
+                    lingering.quiet.as_mut().reset(next);
+                }
+                Poll::Ready(_) => return Poll::Ready(Ok(())),
+                Poll::Pending => return lingering.quiet.as_mut().poll(cx).map(Ok),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -5460,6 +5323,7 @@ struct HttpResponseStart {
 async fn start_http2_on_reactor<B>(
     io: HttpIo,
     request: Request<B>,
+    sent: Option<UploadSent>,
     response_headers_timeout: Duration,
     response_idle_timeout: Duration,
 ) -> Result<HttpResponseStart, HttpRuntimeError>
@@ -5483,7 +5347,7 @@ where
             .map_err(|_| HttpRuntimeError::Protocol)?;
             let driver = tokio::spawn(connection);
             let _driver_guard = AbortOnDrop(driver.abort_handle());
-            let response = tokio::time::timeout(response_headers_timeout, async {
+            let response = response_within(sent.as_ref(), response_headers_timeout, async {
                 sender
                     .ready()
                     .await
@@ -5493,8 +5357,7 @@ where
                     .await
                     .map_err(|_| HttpRuntimeError::Protocol)
             })
-            .await
-            .map_err(|_| HttpRuntimeError::Timeout)??;
+            .await??;
             let (parts, mut body) = response.into_parts();
             let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(2);
             if start_tx
@@ -5554,6 +5417,7 @@ where
 async fn start_http1_on_reactor<B>(
     io: HttpIo,
     request: Request<B>,
+    sent: Option<UploadSent>,
     response_headers_timeout: Duration,
     response_idle_timeout: Duration,
 ) -> Result<HttpResponseStart, HttpRuntimeError>
@@ -5574,11 +5438,13 @@ where
             .map_err(|_| HttpRuntimeError::Protocol)?;
             let driver = tokio::spawn(connection);
             let _driver_guard = AbortOnDrop(driver.abort_handle());
-            let response =
-                tokio::time::timeout(response_headers_timeout, sender.send_request(request))
-                    .await
-                    .map_err(|_| HttpRuntimeError::Timeout)?
-                    .map_err(|_| HttpRuntimeError::Protocol)?;
+            let response = response_within(
+                sent.as_ref(),
+                response_headers_timeout,
+                sender.send_request(request),
+            )
+            .await?
+            .map_err(|_| HttpRuntimeError::Protocol)?;
             let (parts, mut body) = response.into_parts();
             let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(2);
             if start_tx
@@ -5774,6 +5640,7 @@ fn send_once_streaming_with_tls_config(
             let response = start_http2_on_reactor(
                 io,
                 request,
+                None,
                 timeouts.response_headers,
                 timeouts.response_idle,
             )
@@ -5888,11 +5755,7 @@ pub(crate) fn send_once_streaming_with_producer(
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
     let accepted =
         AcceptEncoding::parse(&request.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
-    if request.headers.get("content-length").is_some()
-        || request.headers.get("transfer-encoding").is_some()
-    {
-        return Err(HttpRuntimeError::InvalidRequest);
-    }
+    let size = declared_size(&request.headers)?;
     let expected_authority = authority(&request.url);
     if request.headers.get_all("host").is_some_and(|values| {
         let values = values.collect::<Vec<_>>();
@@ -5946,7 +5809,8 @@ pub(crate) fn send_once_streaming_with_producer(
         (HttpIo::Plain(stream.into_inner()), false)
     };
 
-    let (mut upload, body) = HttpUploadBody::channel(owner);
+    let (mut upload, body) = HttpUploadBody::channel(owner, size, timeouts.response_idle);
+    let sent = upload.sent();
     let mut builder = Request::builder()
         .method(
             hyper::Method::from_bytes(request.method_token.as_bytes())
@@ -5982,6 +5846,7 @@ pub(crate) fn send_once_streaming_with_producer(
             start_http2_on_reactor(
                 io,
                 request,
+                Some(sent),
                 timeouts.response_headers,
                 timeouts.response_idle,
             )
@@ -5990,6 +5855,7 @@ pub(crate) fn send_once_streaming_with_producer(
             start_http1_on_reactor(
                 io,
                 request,
+                Some(sent),
                 timeouts.response_headers,
                 timeouts.response_idle,
             )
@@ -5999,6 +5865,7 @@ pub(crate) fn send_once_streaming_with_producer(
     });
 
     let mut next_chunk = first_chunk;
+    let mut whole = true;
     loop {
         let chunk = match next_chunk.take() {
             Some(chunk) => chunk,
@@ -6019,12 +5886,25 @@ pub(crate) fn send_once_streaming_with_producer(
         if chunk.len() > HTTP_UPLOAD_CHUNK_LIMIT {
             return Err(HttpRuntimeError::InvalidRequest);
         }
-        upload.write_chunk(&chunk)?;
+        match upload.write_chunk(&chunk) {
+            Ok(()) => {}
+            // The peer takes no more, usually because it already answered.
+            Err(HttpRuntimeError::Cancelled)
+                if !crate::executor::current_task_cancel_requested() =>
+            {
+                whole = false;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
     }
     if crate::executor::current_task_cancel_requested() {
         return Err(HttpRuntimeError::Cancelled);
     }
-    upload.finish()?;
+    if whole {
+        upload.finish()?;
+    }
+    drop(upload);
 
     let start = crate::network_future::block_on_current(async {
         start_rx.await.map_err(|_| HttpRuntimeError::Transport)?
@@ -6169,7 +6049,7 @@ pub(crate) fn serve_kept_connection(
         HttpTimeouts {
             response_headers: header_timeout,
             // As long as HTTP/1.1 waits for the next request.
-            response_idle: header_timeout,
+            response_idle: limits.idle.unwrap_or(header_timeout),
             ..DEFAULT_HTTP_SERVER_TIMEOUTS
         },
         HTTP_SERVER_TRANSFER_TIMEOUT,
@@ -6208,6 +6088,7 @@ fn serve_kept_http1(
         Some(crate::http_reuse::KeptConnection::new(
             reuse,
             header_timeout,
+            limits.idle.unwrap_or(header_timeout),
             transfer_timeout,
         )),
         &http2,
@@ -6801,6 +6682,7 @@ fn serve_http2_offloaded(
                         )));
                     }
                 };
+                let upload = crate::http_upload::Progress::of(&request);
                 let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                 let cancellation = Arc::new(RequestTaskCancellation::default());
                 let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6824,6 +6706,7 @@ fn serve_http2_offloaded(
                     RequestCancellationGuard::for_request(owner_executor, cancellation),
                     &expired,
                     limits.handler_timeout,
+                    upload.as_deref(),
                 )
                 .await;
                 // An expired request leaves the shutdown to the guard, since
@@ -7125,6 +7008,7 @@ fn serve_http2_many_offloaded(
                             }
                         }
                     };
+                    let upload = crate::http_upload::Progress::of(&request);
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                     let request_cancellation = Arc::new(RequestTaskCancellation::default());
                     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7154,6 +7038,7 @@ fn serve_http2_many_offloaded(
                         RequestCancellationGuard::for_request(owner_executor, request_cancellation),
                         &expired,
                         limits.handler_timeout,
+                        upload.as_deref(),
                     )
                     .await
                     .unwrap_or_else(|| simple_response(500, b"request handler cancelled"));
@@ -7176,6 +7061,10 @@ fn serve_http2_many_offloaded(
         if let Some(size) = http2_header_list_size(&limits) {
             builder.max_header_list_size(size);
         }
+        // An upload whose program is slow keeps its part of the window.
+        let uploads = limits
+            .uploads
+            .map_or(0, |_| limits.uploads_at_once.min(most_streams as usize));
         let mut connection = Box::pin(
             builder
                 .max_concurrent_streams(Some(most_streams))
@@ -7183,7 +7072,7 @@ fn serve_http2_many_offloaded(
                 // ones that have it.
                 .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
                 .initial_connection_window_size(
-                    HTTP2_STREAM_WINDOW_BYTES * (HTTP2_WAITING_BODIES as u32 + 2),
+                    HTTP2_STREAM_WINDOW_BYTES * (HTTP2_WAITING_BODIES + 2 + uploads) as u32,
                 )
                 .serve_connection(TokioIo::new(stream), service),
         );
@@ -7214,7 +7103,7 @@ fn serve_http2_many_offloaded(
             }
             // Requests and responses alone keep the connection open, not
             // control frames.
-            expired = activity.expired(timeouts.response_idle, transfer_timeout) => match expired {
+            expired = activity.expired(timeouts.response_headers, timeouts.response_idle, transfer_timeout) => match expired {
                 // Like an idle keep-alive connection.
                 Expired::Quiet => {
                     connection.as_mut().graceful_shutdown();
@@ -7675,6 +7564,7 @@ where
             };
             // What is left of a refused body is not the next request.
             let refused = request.refusal.is_some();
+            let upload = crate::http_upload::Progress::of(&request);
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let cancellation = Arc::new(RequestTaskCancellation::default());
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7699,6 +7589,7 @@ where
                 RequestCancellationGuard::for_request(owner_executor, cancellation),
                 &expired,
                 limits.handler_timeout,
+                upload.as_deref(),
             )
             .await;
             let Some(response) = response else {
@@ -7708,6 +7599,7 @@ where
                 )));
             };
             let keep = !refused
+                && upload.is_none_or(|upload| upload.is_complete())
                 && !expired.load(std::sync::atomic::Ordering::Acquire)
                 && kept.is_some_and(|kept| kept.admit_another());
             Ok(to_hyper_response_keeping(response, keep)
@@ -8051,12 +7943,6 @@ async fn parse_incoming_request(
     if limits.headers_exceed(request.headers()) {
         return Err(HttpRuntimeError::HeadersTooLarge);
     }
-    // A peer that waits for `100 Continue` has sent no body yet, so it can be
-    // refused before it does.
-    let announced_too_large = request.body().size_hint().lower() > limits.body_bytes as u64;
-    let refused_before_sending = announced_too_large
-        && (request.headers().get(hyper::header::EXPECT))
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
     let uri = request.uri();
@@ -8080,10 +7966,47 @@ async fn parse_incoming_request(
         body: Vec::new(),
         client: None,
         refusal: None,
+        pending: None,
     };
     parsed
         .validate_query()
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+    let own_limits = (limits.uploads)
+        .and_then(|routes| routes.whole(&parsed))
+        .map(|body_bytes| ServerLimits {
+            body_bytes,
+            ..*limits
+        });
+    let limits = own_limits.as_ref().unwrap_or(limits);
+    // A peer that waits for `100 Continue` has sent no body yet, so it can be
+    // refused before it does.
+    let announced_too_large = body.size_hint().lower() > limits.body_bytes as u64;
+    let refused_before_sending = announced_too_large
+        && (parsed.headers.get("expect"))
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if let Some(routes) = limits.uploads {
+        use crate::http_upload::NotReceived;
+        let http2 = parts.version == hyper::Version::HTTP_2;
+        body = match crate::http_upload::leave_pending(
+            &mut parsed,
+            body,
+            http2,
+            limits,
+            routes,
+            memory,
+        ) {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(parsed),
+            Err(refused) => {
+                let error = match refused {
+                    NotReceived::TooLarge => HttpRuntimeError::BodyTooLarge,
+                    NotReceived::Coded => HttpRuntimeError::UnsupportedCoding,
+                    NotReceived::Busy => HttpRuntimeError::TooManyUploads,
+                };
+                return refuse_body(parsed, error, limits);
+            }
+        };
+    }
     if refused_before_sending {
         return refuse_body(parsed, HttpRuntimeError::BodyTooLarge, limits);
     }
@@ -10005,7 +9928,8 @@ mod tests {
         let outcome = Executor::new().run_with_root(|| {
             let owner = crate::executor::current_task();
             let mut context = Context::from_waker(std::task::Waker::noop());
-            let (mut writer, mut body) = HttpUploadBody::channel(owner);
+            let (mut writer, mut body) =
+                HttpUploadBody::channel(owner, None, Duration::from_secs(1));
             writer.finish().unwrap();
             assert!(body.is_end_stream());
             assert!(matches!(
@@ -10013,7 +9937,7 @@ mod tests {
                 Poll::Ready(None)
             ));
 
-            let (writer, mut body) = HttpUploadBody::channel(owner);
+            let (writer, mut body) = HttpUploadBody::channel(owner, None, Duration::from_secs(1));
             drop(writer);
             assert!(!body.is_end_stream());
             assert!(matches!(
@@ -11062,6 +10986,7 @@ mod tests {
                 let response = block_on_current(start_http2_on_reactor(
                     HttpIo::Plain(stream.into_inner()),
                     request,
+                    None,
                     Duration::from_secs(2),
                     Duration::from_secs(2),
                 ))
@@ -11966,6 +11891,7 @@ mod tests {
                             response_headers: Duration::from_secs(2),
                             response_idle: Duration::from_secs(2),
                         },
+                        sent: None,
                         response,
                     },
                     receiver,
@@ -12125,6 +12051,7 @@ mod tests {
                     response_headers: Duration::from_secs(5),
                     response_idle: Duration::from_secs(5),
                 },
+                sent: None,
                 response,
             };
             let request_task = tokio::spawn(run_http2_request(sender, command));

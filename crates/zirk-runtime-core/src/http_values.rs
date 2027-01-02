@@ -115,6 +115,25 @@ impl HttpStatusCode {
     }
 }
 
+/// A body that the server has not read, for the program to receive by parts.
+/// The server knows what is inside.
+#[derive(Clone)]
+pub struct PendingBody(pub std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for PendingBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PendingBody")
+    }
+}
+
+impl PartialEq for PendingBody {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PendingBody {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequestValues {
     pub method: HttpMethod,
@@ -128,6 +147,8 @@ pub struct HttpRequestValues {
     pub client: Option<std::net::IpAddr>,
     /// Why a server did not keep the body, which is empty then.
     pub refusal: Option<&'static str>,
+    /// The body, which is empty then, when the route receives it by parts.
+    pub pending: Option<PendingBody>,
 }
 
 impl HttpRequestValues {
@@ -140,6 +161,7 @@ impl HttpRequestValues {
             body: Vec::new(),
             client: None,
             refusal: None,
+            pending: None,
         }
     }
 
@@ -1059,6 +1081,7 @@ mod tests {
             body: Vec::new(),
             client: None,
             refusal: None,
+            pending: None,
         };
 
         let debug = format!("{request:?}");

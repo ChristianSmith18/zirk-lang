@@ -113,7 +113,7 @@ fn generate_document(
                     Some(serde_json::json!({ "required": required, "content": content }));
                 continue;
             }
-            if binding.binding == RouteParameterBinding::FormFile {
+            if binding.binding.is_file() {
                 let name = binding.key.as_deref().unwrap_or(&binding.label);
                 files.push((name, binding.type_name.starts_with("List<"), required));
                 continue;

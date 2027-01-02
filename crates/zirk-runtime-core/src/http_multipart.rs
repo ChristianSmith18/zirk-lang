@@ -215,7 +215,7 @@ fn first_delimiter(body: &[u8], marker: &[u8]) -> Option<usize> {
     }
 }
 
-fn valid_boundary(boundary: &[u8]) -> bool {
+pub(crate) fn valid_boundary(boundary: &[u8]) -> bool {
     !boundary.is_empty()
         && boundary.len() <= MAX_MULTIPART_BOUNDARY_BYTES
         && boundary.iter().enumerate().all(|(index, byte)| {
@@ -239,11 +239,11 @@ fn valid_boundary(boundary: &[u8]) -> bool {
         })
 }
 
-fn valid_final_crlf(suffix: &[u8]) -> bool {
+pub(crate) fn valid_final_crlf(suffix: &[u8]) -> bool {
     suffix.is_empty() || suffix == b"\r\n"
 }
 
-fn parse_part_headers(
+pub(crate) fn parse_part_headers(
     bytes: &[u8],
 ) -> Result<(String, Option<String>, Option<String>), MultipartError> {
     if bytes.iter().enumerate().any(|(index, byte)| match byte {
