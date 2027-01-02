@@ -232,6 +232,7 @@ impl Here {
         request.client = self.client;
         let deadline = Instant::now() + limit;
         if way == Way::Here {
+            crate::network_future::load::answered_here();
             JOINED.with_borrow_mut(|joined| match joined {
                 Some(_) => crate::collector::safepoint_poll(),
                 None => *joined = Some(crate::collector::register_managed_mutator()),

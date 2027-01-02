@@ -44,6 +44,14 @@ pub(super) struct RouteSite {
     is_server: bool,
 }
 
+impl RouteSite {
+    /// Whether it runs the functions of the routes, as a server or a middleware
+    /// does. They choose their thread by themselves, so it is judged apart.
+    fn runs_others(&self) -> bool {
+        self.handler.is_none()
+    }
+}
+
 /// The library functions that keep a function to answer requests with it.
 const REGISTERS: &[&str] = &[
     "HTTPRouter.route",
@@ -77,10 +85,18 @@ const PURE_LEAVES: &[&str] = &[
     "std.json.pointer_error_kind_dynamic",
     "std.json.jsonpath_dynamic",
     "std.json.schema_validate_dynamic",
+    "std.path.Path.display",
+    // They read what the terminal is and the variables of the process.
+    "std.terminal.color_level",
+    "std.terminal.render",
 ];
 
 /// The library leaves that only write text at once, whole and in order.
 const WRITING_LEAVES: &[&str] = &[
+    "std.io.stdout.write",
+    "std.io.stdout.write_line",
+    "std.io.stderr.write",
+    "std.io.stderr.write_line",
     "std.io.stdout.print",
     "std.io.stdout.println",
     "std.io.stderr.print",
@@ -88,7 +104,39 @@ const WRITING_LEAVES: &[&str] = &[
 ];
 
 /// Built-in names whose call only makes a value.
-const PURE_CALLS: &[&str] = &["Ok", "Error", "List", "Array", "Map", "Set"];
+const PURE_CALLS: &[&str] = &[
+    "Ok",
+    "Error",
+    "RuntimeError",
+    "JsonConversionError",
+    "List",
+    "Array",
+    "Map",
+    "Set",
+];
+
+/// The operations, by their number, that only compute, of the leaves that do
+/// many things with one function.
+const PURE_OPERATIONS: &[(&str, &[u64])] = &[
+    // Leaving the files of the request where they are. Only a request that the
+    // program receives by parts has any, so on another thread it does nothing.
+    ("std.http.value_operation", &[31]),
+    // The number of a new resolver, the text of a record, and reading settings.
+    ("std.net.dns_operation", &[90, 92, 93]),
+];
+
+fn is_pure_operation(binding: &str, call: &CallExpr) -> bool {
+    // A jar has a lock of its own, and the rest only reads and writes text.
+    if matches!(&*call.callee, Expr::Field(field) if field.name.name == "cookie_operation_native") {
+        return true;
+    }
+    let Some(Expr::Int(number)) = call.args.first().map(|given| &given.value) else {
+        return false;
+    };
+    (PURE_OPERATIONS.iter())
+        .filter(|(leaf, _)| *leaf == binding)
+        .any(|(_, pure)| pure.iter().any(|&pure| number.value == pure.into()))
+}
 
 /// The names of the functions that the library leaves to the runtime.
 pub(super) fn stands_for_native(name: &str) -> bool {
@@ -142,6 +190,8 @@ impl<'a> Walk<'a, '_> {
             | Base::Char
             | Base::Boolean
             | Base::String
+            // Compiled once, and nothing changes it.
+            | Base::Regex
             | Base::Duration
             | Base::Instant
             | Base::Period
@@ -201,6 +251,7 @@ impl<'a> Walk<'a, '_> {
             if !PURE_LEAVES.contains(&binding.as_str())
                 && !WRITING_LEAVES.contains(&binding.as_str())
                 && !binding.starts_with("std.json.tape.")
+                && !is_pure_operation(binding, call)
             {
                 self.hinder(at, leaf_reason(binding));
             }
@@ -243,10 +294,26 @@ impl<'a> Walk<'a, '_> {
             },
             _ => called,
         };
-        let is_value = Type::from_name(named).is_some_and(|ty| self.is_safe_receiver(ty));
+        let is_variant = self.class_named(named).is_none() && self.makes_variant(called, call);
+        let is_value =
+            is_variant || Type::from_name(named).is_some_and(|ty| self.is_safe_receiver(ty));
         if stands_for_native || !(is_value || PURE_CALLS.contains(&named)) {
             self.hinder(at, format!("it calls `{called}`, which is not checked"));
         }
+    }
+
+    /// Whether `call` makes the variant `name` of an enum, which may be of
+    /// another module.
+    fn makes_variant(&self, name: &str, call: &CallExpr) -> bool {
+        let checker = self.checker;
+        let Some(ty) = checker.expr_types.get(&call.span) else {
+            return false;
+        };
+        let made = match ty.base {
+            Base::Enum(id) => &checker.enums[id as usize],
+            _ => return false,
+        };
+        made.discriminant(name).is_some()
     }
 
     /// Records what this call of the library gives to the runtime to answer
@@ -332,7 +399,9 @@ impl<'a> Walk<'a, '_> {
     }
 
     /// The bodies that run without a request: those the program reaches, other
-    /// than through a route, a middleware or a server.
+    /// than through a route, a middleware or a server. A function that one of
+    /// them makes is there too if one of them calls it or the library is given
+    /// it, and not if only what answers requests does.
     fn outside_routes(&self, program: Body) -> HashSet<Body> {
         let routes: HashSet<Body> = self.flow.routes.iter().map(|route| route.body).collect();
         let mut found: Vec<Body> = vec![program];
@@ -340,27 +409,42 @@ impl<'a> Walk<'a, '_> {
         // What a class starts its static fields with runs in no body of its own.
         found.push(None);
         let mut seen: HashSet<Body> = found.iter().copied().collect();
-        let mut made: HashMap<Body, Vec<Body>> = HashMap::new();
-        for escape in &self.escapes {
-            made.entry(escape.made_in).or_default().push(escape.body);
-        }
+        // By the body that makes them, the functions that something runs.
+        let mut run: HashMap<Body, Vec<Body>> = HashMap::new();
+        let mut is_run = vec![false; self.escapes.len()];
         let mut next = 0;
-        while next < found.len() {
-            let body = found[next];
+        let mut values: Vec<(Type, &[held::Source])> = (self.flow.given_to_library.iter())
+            .map(|(ty, sources)| (*ty, sources.as_slice()))
+            .collect();
+        loop {
+            for (ty, sources) in values.drain(..) {
+                for &number in self.candidates(ty, sources).iter() {
+                    let escape = &self.escapes[number];
+                    if routes.contains(&escape.body) || std::mem::replace(&mut is_run[number], true)
+                    {
+                        continue;
+                    }
+                    run.entry(escape.made_in).or_default().push(escape.body);
+                    if seen.contains(&escape.made_in) && seen.insert(escape.body) {
+                        found.push(escape.body);
+                    }
+                }
+            }
+            let Some(&body) = found.get(next) else {
+                return seen;
+            };
             next += 1;
-            // `None` stands for every function value, and here only for those
-            // that one of these bodies makes.
+            // `None` stands for every function value, and those are followed.
             let called =
                 (self.flow.calls.get(&body).into_iter().flatten()).filter(|_| body.is_some());
-            let made =
-                (made.get(&body).into_iter().flatten()).filter(|callee| !routes.contains(callee));
-            for &callee in called.chain(made) {
+            for &callee in called.chain(run.get(&body).into_iter().flatten()) {
                 if seen.insert(callee) {
                     found.push(callee);
                 }
             }
+            let of_body = self.flow.value_calls.get(&body).into_iter().flatten();
+            values.extend(of_body.map(|call| (call.ty, call.sources.as_slice())));
         }
-        seen
     }
 
     /// The functions that these sources can be.
@@ -576,7 +660,7 @@ impl<'a> Walk<'a, '_> {
         let none = HashSet::new();
         let mut marks: HashMap<usize, Bits> = HashMap::new();
         for route in self.flow.routes.iter().filter(|route| route.body.is_some()) {
-            let apart = if route.is_server { &apart } else { &none };
+            let apart = if route.runs_others() { &apart } else { &none };
             let reachable = self.known_reachable(route.body, &outside, apart);
             for (node, _) in self.shared_by_route(route.body, &reachable, &outside) {
                 marks.entry(node).or_default().insert(route.id);
@@ -591,12 +675,14 @@ impl<'a> Walk<'a, '_> {
     pub(super) fn route_answers(&mut self, program: Body) -> (Vec<HttpRoute>, Vec<HttpRoute>) {
         let outside = self.outside_routes(program);
         let during = self.while_serving();
-        let mut others: HashMap<usize, Vec<Write>> = HashMap::new();
+        // With whether only requests make each one.
+        let mut others: HashMap<usize, Vec<(Write, bool)>> = HashMap::new();
         for (body, writes) in &self.flow.placed {
             if during.as_ref().is_none_or(|during| during.contains(body)) {
+                let in_request = !outside.contains(body);
                 for write in writes {
                     let node = self.graph.find(write.node);
-                    others.entry(node).or_default().push(write.clone());
+                    (others.entry(node).or_default()).push((write.clone(), in_request));
                 }
             }
         }
@@ -618,64 +704,23 @@ impl<'a> Walk<'a, '_> {
                 (around, at, operation.to_string())
             })
             .collect();
-        let program_side =
-            |walk: &Self, at: Span| (!walk.graph.library.contains(&at.file)).then_some(at);
         let apart = self.apart();
         let none = HashSet::new();
         let mut servers = Vec::new();
-        let mut answered = places::Answered::default();
+        let captured = (self.flow.uses.values().flatten())
+            .map(|(node, _)| *node)
+            .collect();
+        let mut answered = places::Answered::new(captured);
         let mut answers = Vec::new();
         for route in std::mem::take(&mut self.flow.routes) {
-            let mut obstacles: Vec<RouteObstacle> = Vec::new();
-            if route.body.is_none() {
-                obstacles.push(RouteObstacle {
-                    at: program_side(self, route.at),
-                    reason: "its function is a value the compiler cannot follow".to_owned(),
-                });
-            } else {
-                let mut reachable = self.known_reachable(
-                    route.body,
-                    &outside,
-                    if route.is_server { &apart } else { &none },
-                );
-                for (at, reason) in std::mem::take(&mut reachable.unknown) {
-                    obstacles.push(RouteObstacle {
-                        at: program_side(self, at),
-                        reason,
-                    });
-                }
-                for body in &reachable.bodies {
-                    for (at, reason) in self.flow.obstacles.get(body).into_iter().flatten() {
-                        obstacles.push(RouteObstacle {
-                            at: program_side(self, *at),
-                            reason: reason.clone(),
-                        });
-                    }
-                }
-                for (around, at, operation) in &operations {
-                    if around.iter().any(|body| reachable.seen.contains(body)) {
-                        obstacles.push(RouteObstacle {
-                            at: program_side(self, *at),
-                            reason: format!("it uses {operation}, which needs its task"),
-                        });
-                    }
-                }
-                let shared = self.shared_by_route(route.body, &reachable, &outside);
-                self.shared_writes(
-                    &route,
-                    &reachable.bodies,
-                    shared,
-                    &others,
-                    &mut answered,
-                    &mut obstacles,
-                );
-            }
-            // Those with a place in the program first, in reading order.
-            obstacles.sort_by_key(|obstacle| {
-                let at = obstacle.at.map(|at| self.checker.places.order(at));
-                (at.is_none(), at, obstacle.reason.clone())
-            });
-            obstacles.dedup();
+            let obstacles = self.obstacles_of(
+                &route,
+                if route.runs_others() { &apart } else { &none },
+                &outside,
+                &others,
+                &operations,
+                &mut answered,
+            );
             let answers = if route.is_server {
                 &mut servers
             } else {
@@ -693,6 +738,69 @@ impl<'a> Walk<'a, '_> {
         (answers, servers)
     }
 
+    /// What keeps the function of `route` on the thread of the program, without
+    /// what the functions of `apart` do.
+    fn obstacles_of(
+        &mut self,
+        route: &RouteSite,
+        apart: &HashSet<Body>,
+        outside: &HashSet<Body>,
+        others: &HashMap<usize, Vec<(Write, bool)>>,
+        operations: &[(Vec<Body>, Span, String)],
+        answered: &mut places::Answered,
+    ) -> Vec<RouteObstacle> {
+        let program_side =
+            |walk: &Self, at: Span| (!walk.graph.library.contains(&at.file)).then_some(at);
+        let mut obstacles: Vec<RouteObstacle> = Vec::new();
+        if route.body.is_none() {
+            obstacles.push(RouteObstacle {
+                at: program_side(self, route.at),
+                reason: "its function is a value the compiler cannot follow".to_owned(),
+            });
+        } else {
+            let mut reachable = self.known_reachable(route.body, outside, apart);
+            for (at, reason) in std::mem::take(&mut reachable.unknown) {
+                obstacles.push(RouteObstacle {
+                    at: program_side(self, at),
+                    reason,
+                });
+            }
+            for body in &reachable.bodies {
+                for (at, reason) in self.flow.obstacles.get(body).into_iter().flatten() {
+                    obstacles.push(RouteObstacle {
+                        at: program_side(self, *at),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            for (around, at, operation) in operations {
+                if around.iter().any(|body| reachable.seen.contains(body)) {
+                    obstacles.push(RouteObstacle {
+                        at: program_side(self, *at),
+                        reason: format!("it uses {operation}, which needs its task"),
+                    });
+                }
+            }
+            let shared = self.shared_by_route(route.body, &reachable, outside);
+            self.shared_writes(
+                route,
+                &reachable.bodies,
+                shared,
+                outside,
+                others,
+                answered,
+                &mut obstacles,
+            );
+        }
+        // Those with a place in the program first, in reading order.
+        obstacles.sort_by_key(|obstacle| {
+            let at = obstacle.at.map(|at| self.checker.places.order(at));
+            (at.is_none(), at, obstacle.reason.clone())
+        });
+        obstacles.dedup();
+        obstacles
+    }
+
     /// Every value the route shares and something writes, whoever it is: other
     /// requests may be reading it.
     fn shared_writes(
@@ -700,7 +808,8 @@ impl<'a> Walk<'a, '_> {
         route: &RouteSite,
         bodies: &[Body],
         shared: Captured,
-        others: &HashMap<usize, Vec<Write>>,
+        outside: &HashSet<Body>,
+        others: &HashMap<usize, Vec<(Write, bool)>>,
         answered: &mut places::Answered,
         obstacles: &mut Vec<RouteObstacle>,
     ) {
@@ -731,11 +840,12 @@ impl<'a> Walk<'a, '_> {
             let Some(writes) = placed.get(body) else {
                 continue;
             };
+            let in_request = !outside.contains(body);
             for write in writes {
                 let class = self.graph.find(write.node);
                 if let Some((name, starts)) = names.get(&class)
                     && !write.guarded
-                    && self.touches(&write.places, &accesses, starts, answered)
+                    && self.touches(&write.places, &accesses, starts, in_request, answered)
                 {
                     own.insert(class);
                     obstacles.push(RouteObstacle {
@@ -746,15 +856,15 @@ impl<'a> Walk<'a, '_> {
             }
         }
         self.flow.placed = placed;
-        let of_route = |(node, _): &(&usize, &Vec<Write>)| {
+        let of_route = |(node, _): &(&usize, &Vec<(Write, bool)>)| {
             !own.contains(node) && self.graph.nodes[**node].routes.contains(route.id)
         };
-        for (&node, write) in (others.iter().filter(of_route))
+        for (&node, (write, in_request)) in (others.iter().filter(of_route))
             .flat_map(|(node, writes)| writes.iter().map(move |write| (node, write)))
         {
             let named = names.get(&node);
             let starts = named.map_or(&everything, |(_, starts)| starts);
-            if !self.touches(&write.places, &accesses, starts, answered) {
+            if !self.touches(&write.places, &accesses, starts, *in_request, answered) {
                 continue;
             }
             let reason = match named {

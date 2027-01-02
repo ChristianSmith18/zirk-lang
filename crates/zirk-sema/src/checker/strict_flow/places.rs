@@ -18,6 +18,8 @@ pub(super) enum Place {
     Field(Base, Arc<str>),
     /// The elements of a collection.
     Elements(Base),
+    /// The same, written through what keeps the collection under a name.
+    Through(Base, held::Holder),
     /// A static field, by the declaration of its class.
     Static(Span, Arc<str>),
     /// A value and everything reached from it: only for reads.
@@ -146,6 +148,19 @@ pub(super) struct Answered {
     reached: KnownReached,
     /// For each place written, the reads that can be of the same memory.
     reads: HashMap<u32, Bits>,
+    /// The variables that a function inside their body also uses.
+    captured: HashSet<usize>,
+    /// Whether each place written has a collection of its own.
+    own: HashMap<u32, bool>,
+}
+
+impl Answered {
+    pub(super) fn new(captured: HashSet<usize>) -> Self {
+        Self {
+            captured,
+            ..Self::default()
+        }
+    }
 }
 
 /// Whether a type says nothing about what its values are.
@@ -427,6 +442,17 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The elements of the collection that `expr` gives, for a write.
+    pub(super) fn elements_of(&mut self, expr: &Expr) -> Place {
+        let base = self.base_of(expr);
+        if self.follows_places
+            && let Some(holder) = self.holder_of(expr)
+        {
+            return Place::Through(base, holder);
+        }
+        Place::Elements(base)
+    }
+
     /// What the functions that a value of this type can be write of what they
     /// receive.
     pub(super) fn places_of_value(&mut self, ty: Option<Type>, sources: &[held::Source]) -> Bits {
@@ -618,7 +644,7 @@ impl Walk<'_, '_> {
     fn holds(&self, reached: &Reached, place: &Place) -> bool {
         reached.all
             || match place {
-                Place::Any | Place::Inside(_) => true,
+                Place::Any | Place::Inside(_) | Place::Through(..) => true,
                 Place::Static(class, _) => reached.statics.contains(class),
                 Place::Field(base, _) => match self.class_id(*base) {
                     Some(class) => (self.kinds[class as usize].iter())
@@ -632,8 +658,24 @@ impl Walk<'_, '_> {
             }
     }
 
+    /// Whether a value reached from there can be what keeps a collection of its
+    /// own in `holder`.
+    fn holds_owner(&self, reached: &Reached, holder: &held::Holder) -> bool {
+        match holder {
+            held::Holder::Variable(_) => false,
+            held::Holder::Field(class, _) => {
+                reached.all
+                    || (self.kinds[*class as usize].iter())
+                        .any(|kind| reached.classes.contains(kind))
+            }
+        }
+    }
+
     /// Whether the read and the write can be of the same memory.
     fn meet(&self, read: &Place, write: &Place, known: &mut KnownReached) -> bool {
+        if let Place::Through(base, _) = read {
+            return self.meet(&Place::Elements(*base), write, known);
+        }
         match (read, write) {
             (Place::Any, _) | (_, Place::Any) => true,
             (Place::Inside(base), _) => {
@@ -655,17 +697,31 @@ impl Walk<'_, '_> {
     }
 
     /// Whether any of `writes` is to a place that the route uses in something
-    /// it shares, which starts from `starts`.
+    /// it shares, which starts from `starts`. `in_request` tells that only
+    /// requests run what writes.
     pub(super) fn touches(
         &self,
         writes: &Bits,
         accesses: &Bits,
         starts: &BTreeSet<Start>,
+        in_request: bool,
         answered: &mut Answered,
     ) -> bool {
         let shared = self.reached_once(starts, &mut answered.reached);
         writes.iter().any(|number| {
-            let write = &self.places.known[number as usize];
+            let mut elements = None;
+            let mut write = &self.places.known[number as usize];
+            if let Place::Through(base, holder) = write {
+                let is_own = in_request
+                    && *(answered.own.entry(number))
+                        .or_insert_with(|| self.is_own(holder, &answered.captured));
+                if is_own && !self.holds_owner(&shared, holder) {
+                    return false;
+                }
+                write = elements.insert(Place::Elements(*base));
+            }
+            // All those with the same elements have the same answer.
+            let number = self.places.numbers.get(write).copied().unwrap_or(number);
             if !self.holds(&shared, write) {
                 return false;
             }

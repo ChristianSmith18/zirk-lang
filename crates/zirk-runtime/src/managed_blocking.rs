@@ -91,7 +91,7 @@ impl Workers {
     /// Whether one of these threads will run `job`.
     pub(crate) fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
         self.are_ready()
-            && (lock(&self.pool).as_ref()).is_some_and(|pool| pool.try_submit(job).is_ok())
+            && (lock(self.pool).as_ref()).is_some_and(|pool| pool.try_submit(job).is_ok())
     }
 
     /// Whether these threads run, starting them if they do not. No where the

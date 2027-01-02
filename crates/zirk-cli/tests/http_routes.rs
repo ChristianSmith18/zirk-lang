@@ -124,6 +124,8 @@ class Visit {
     construct(app: Shop) { this.app = app; }
     note(value: String): Void { this.seen += 1; this.notes.add(value); }
 }
+class Kinds { mut names: List<String>; construct(names: List<String>) { this.names = names; } }
+class Notes { mut lines: List<String> = []; add(value: String): Void { this.lines.add(value); } }
 class Tally { static inmut limit: Int32 = 9; }
 class Base { mut level: Int32; construct() { this.level = 0; } }
 class Derived extends Base { construct() { super(); } }
@@ -335,6 +337,36 @@ fn what_a_request_makes_is_apart_from_what_it_keeps() {
 
 /// Once a scope is kept in the application, what is written in a scope may be
 /// in the one that another request reads.
+/// Every route here uses a list of texts that all of them share, so only what
+/// keeps each list tells apart the ones that a request makes.
+#[test]
+fn a_list_of_the_request_is_not_the_shared_one_of_its_type() {
+    let main = [
+        "    inmut state = Kinds([\"a\"]);\n    mut shared: List<String> = [\"a\"];\n",
+        &route("/ok-made", "{ mut own: List<String> = []; own.add(state.names[0]); return text(own[0]); }"),
+        &route("/ok-made-later", "{ mut own: List<String> = List(); if request.target() == \"x\" { own = state.names.clone(); } own.add(\"y\"); return text(own[0] + state.names[0]); }"),
+        &route("/ok-field", "{ inmut own = Notes(); own.add(state.names[0]); return text(own.lines[0]); }"),
+    ]
+    .concat();
+    check("own_lists", &main);
+
+    let main = [
+        "    inmut state = Kinds([\"a\"]);\n    inmut notes = Notes();\n    mut kept: List<List<String>> = [];\n",
+        &route("/no-read", "text(state.names[0] + notes.lines.length.to_string() + kept.length.to_string())"),
+        &route("/no-shared-field", "{ notes.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-condition", "{ mut own: List<String> = []; if request.target() == \"x\" { own = state.names; } own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-alias", "{ inmut own = state.names; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-alias-of-alias", "{ inmut first = state.names; inmut own = first; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-left-behind", "{ mut own: List<String> = []; kept.add(own); own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-replaced", "{ mut own: List<String> = []; state.names = own; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-given", "{ push_to(state.names); return text(\"ok\"); }"),
+        &route("/no-loop", "{ for own in kept { own.add(\"x\"); } return text(\"ok\"); }"),
+        &route("/no-field-given", "{ inmut own = Kinds(state.names); own.names.add(\"x\"); return text(\"ok\"); }"),
+    ]
+    .concat();
+    check("shared_lists", &main);
+}
+
 #[test]
 fn what_a_request_leaves_behind_is_shared() {
     let main = [

@@ -594,6 +594,8 @@ struct Walk<'a, 'p> {
     parameters: HashMap<Body, Vec<usize>>,
     /// The function values that each variable and field gets, in any round.
     held: held::Held,
+    /// The variables that a declaration with a name of its own makes.
+    bound: HashSet<usize>,
     known_candidates: RefCell<held::Candidates>,
     /// For each class, itself and every one that derives from it.
     kinds: Vec<Vec<u32>>,
@@ -901,6 +903,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let first = init.map(|init| (init, self.sources(init)));
         let node = self.declare_followed(name);
         self.follow(held::Holder::Variable(node));
+        self.bound.insert(node);
         if let Some((init, sources)) = first {
             self.hold_sources(held::Holder::Variable(node), init, sources);
         }
@@ -1018,7 +1021,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.write(receiver, index.span, || {
                         "an element is written here".to_owned()
                     });
-                    let place = Place::Elements(self.base_of(&index.receiver));
+                    let place = self.elements_of(&index.receiver);
                     self.write_place(receiver, index.span, place);
                     self.keep(receiver, value);
                 }
@@ -1035,7 +1038,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.write(receiver, slice.span, || {
                         "a slice is replaced here".to_owned()
                     });
-                    let place = Place::Elements(self.base_of(&slice.receiver));
+                    let place = self.elements_of(&slice.receiver);
                     self.write_place(receiver, slice.span, place);
                     let elements = value.map(|v| self.graph.inner(v));
                     self.keep(receiver, elements);
@@ -2052,6 +2055,21 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// The types of the values that a method of a collection may compare.
+    fn compared_by(&self, ty: Type) -> Vec<Type> {
+        let checker = self.checker;
+        match ty.base {
+            Base::List(id) => vec![checker.list_types[id as usize]],
+            Base::Array(id) => vec![checker.array_types[id as usize]],
+            Base::Set(id) => vec![checker.set_types[id as usize]],
+            Base::Map(id) => {
+                let entry = &checker.map_types[id as usize];
+                vec![entry.key, entry.value]
+            }
+            _ => vec![ANY],
+        }
+    }
+
     /// Whether no class adopts this contract, so nothing answers its methods.
     fn nothing_implements(&self, ty: Type) -> bool {
         let contract = match ty.base {
@@ -2603,7 +2621,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.write(receiver, call.span, || {
                     format!("`{name}` modifies {shown} here")
                 });
-                self.write_place(receiver, call.span, Place::Elements(ty.base));
+                let place = match receiver_expr {
+                    Some(expr) => self.elements_of(expr),
+                    None => Place::Elements(ty.base),
+                };
+                self.write_place(receiver, call.span, place);
             }
             for (argument, value) in call.args.iter().zip(&arguments) {
                 if KEEPS_ELEMENTS_OF.contains(&name) {
@@ -2623,9 +2645,12 @@ impl<'a, 'p> Walk<'a, 'p> {
             if !string {
                 let element = self.graph.inner(receiver);
                 let answered = self.graph.node(Key::Implicit(call.span, 4));
+                let compared = self.compared_by(ty);
                 for &value in &arguments {
                     let other = [Arg::positional(value)];
-                    self.implicit(call.span, ANY, "_equals", element, &other, answered);
+                    for &ty in &compared {
+                        self.implicit(call.span, ty, "_equals", element, &other, answered);
+                    }
                 }
             }
             if string {
@@ -2987,6 +3012,7 @@ impl Checker<'_> {
             written_by: HashMap::new(),
             parameters: HashMap::new(),
             held: held::Held::default(),
+            bound: HashSet::new(),
             known_candidates: RefCell::default(),
             kinds: self.kinds_of_classes(),
             looked_at: RefCell::default(),

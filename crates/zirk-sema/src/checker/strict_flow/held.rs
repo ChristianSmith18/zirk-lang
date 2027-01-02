@@ -22,6 +22,8 @@ pub(super) enum Holder {
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Source {
     Body(Span),
+    /// A collection that the expression itself makes.
+    Made,
     From(Holder),
     /// A value that is not followed.
     Any,
@@ -29,6 +31,13 @@ pub(super) enum Source {
 
 /// The bodies already found for a call, by its type and its sources.
 pub(super) type Candidates = HashMap<(Type, Vec<Source>), Rc<[usize]>>;
+
+fn is_collection(base: Base) -> bool {
+    matches!(
+        base,
+        Base::List(_) | Base::Array(_) | Base::Map(_) | Base::Set(_)
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Held {
@@ -80,6 +89,7 @@ impl Walk<'_, '_> {
             Expr::Cast(cast) => self.sources(&cast.expr),
             Expr::Satisfies(satisfies) => self.sources(&satisfies.expr),
             Expr::Transfer(transfer) => self.sources(&transfer.expr),
+            made if self.makes_collection(made) => vec![Source::Made],
             _ => vec![Source::Any],
         }
     }
@@ -92,10 +102,80 @@ impl Walk<'_, '_> {
             .map(|class| Holder::Field(class, Arc::from(name)))
     }
 
-    /// Whether a value of this expression may be a function.
-    fn may_be_function(&self, expr: &Expr) -> bool {
+    /// Whether a value of this expression may be a function or a collection.
+    fn is_noted(&self, expr: &Expr) -> bool {
         matches!(expr, Expr::Lambda(_))
-            || (self.ty(expr)).is_none_or(|ty| self.may_be(ty.base, Base::Function(0)))
+            || (self.ty(expr))
+                .is_none_or(|ty| is_collection(ty.base) || self.may_be(ty.base, Base::Function(0)))
+    }
+
+    /// Whether nothing else has the collection that `expr` gives.
+    fn makes_collection(&self, expr: &Expr) -> bool {
+        if !(self.ty(expr)).is_some_and(|ty| is_collection(ty.base)) {
+            return false;
+        }
+        match expr {
+            Expr::Collection(_) => true,
+            Expr::Call(call) => match &*call.callee {
+                Expr::Path(name) => {
+                    matches!(name.name.as_str(), "List" | "Array" | "Map" | "Set")
+                        && self.class_named(&name.name).is_none()
+                        && self.function_named(&name.name, name.span).is_none()
+                }
+                Expr::Field(field) => {
+                    matches!(field.name.name.as_str(), "clone" | "split")
+                        && (self.ty(&field.object))
+                            .is_some_and(|ty| ty.base == Base::String || is_collection(ty.base))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// What keeps the collection that `expr` names, if it has a name.
+    pub(super) fn holder_of(&mut self, expr: &Expr) -> Option<Holder> {
+        match expr {
+            Expr::Path(path) => self.lookup(&path.name)?.node.map(Holder::Variable),
+            Expr::Field(field) => {
+                let class = self.class_of(Type::of(self.base_of(&field.object)))?;
+                self.field_holder(class, &field.name.name)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `holder` only ever gets collections that were made for it. One
+    /// of a variable is then as new as the run of its body, and one of a field
+    /// belongs to its object. Giving the collection to something that requests
+    /// share is a write of its own.
+    pub(super) fn is_own(&self, holder: &Holder, captured: &HashSet<usize>) -> bool {
+        if self.held.all_open {
+            return false;
+        }
+        let mut seen: HashSet<&Holder> = std::iter::once(holder).collect();
+        let mut next = vec![holder];
+        while let Some(holder) = next.pop() {
+            let is_closed = match holder {
+                Holder::Variable(node) => self.bound.contains(node) && !captured.contains(node),
+                Holder::Field(_, name) => !self.held.open_fields.contains(name),
+            };
+            let Some(given) = self.held.given.get(holder).filter(|_| is_closed) else {
+                return false;
+            };
+            for source in given {
+                match source {
+                    Source::Made => {}
+                    Source::From(from @ Holder::Variable(_)) => {
+                        if seen.insert(from) {
+                            next.push(from);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// `holder` starts out empty: everything it gets is noted.
@@ -122,7 +202,7 @@ impl Walk<'_, '_> {
 
     /// `holder` gets the value of `expr`.
     pub(super) fn hold(&mut self, holder: Holder, expr: &Expr) {
-        if !self.follows_places || !self.may_be_function(expr) {
+        if !self.follows_places || !self.is_noted(expr) {
             return;
         }
         let sources = self.sources(expr);
@@ -131,7 +211,7 @@ impl Walk<'_, '_> {
 
     /// `holder` gets the value of `expr`, which comes from `sources`.
     pub(super) fn hold_sources(&mut self, holder: Holder, expr: &Expr, sources: Vec<Source>) {
-        if !self.follows_places || !self.may_be_function(expr) {
+        if !self.follows_places || !self.is_noted(expr) {
             return;
         }
         for source in sources {
@@ -144,7 +224,7 @@ impl Walk<'_, '_> {
 
     /// The field `name` of a value of the type `object` gets `expr`.
     pub(super) fn hold_field(&mut self, object: Base, name: &str, expr: &Expr) {
-        if !self.follows_places || !self.may_be_function(expr) {
+        if !self.follows_places || !self.is_noted(expr) {
             return;
         }
         let holder =
@@ -187,6 +267,7 @@ impl Walk<'_, '_> {
             match &field.default {
                 // Its names mean something else where an object is made.
                 Some(default @ (Expr::Lambda(_) | Expr::Null(_))) => self.hold(holder, default),
+                Some(default) if self.makes_collection(default) => self.hold(holder, default),
                 Some(_) => self.hold_any(holder),
                 None => {}
             }
@@ -271,6 +352,7 @@ impl Walk<'_, '_> {
         while let Some(source) = next.pop() {
             match source {
                 Source::Any => return None,
+                Source::Made => {}
                 Source::Body(body) => {
                     bodies.insert(*body);
                 }

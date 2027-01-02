@@ -70,12 +70,12 @@ mod beside {
     }
 
     /// One for each reactor.
-    static WOKEN: [Mutex<Woken>; super::MOST_REACTORS] = [const {
+    static WOKEN: [Mutex<Woken>; super::REACTORS] = [const {
         Mutex::new(Woken {
             operations: VecDeque::new(),
             runner: None,
         })
-    }; super::MOST_REACTORS];
+    }; super::REACTORS];
 
     fn woken(reactor: usize) -> MutexGuard<'static, Woken> {
         WOKEN[reactor]
@@ -436,28 +436,42 @@ pub(crate) fn processors() -> usize {
 /// The program, both reactors, and one for everything else.
 const PROCESSORS_FOR_TWO: usize = 4;
 
-/// The first reactor and the most that share the connections of a busy server.
-const MOST_REACTORS: usize = 9;
+/// The most reactors that answer by themselves. More than this take the time of
+/// each other without answering more.
+const MOST_ANSWERING: usize = 9;
+/// Those and the first one.
+const REACTORS: usize = MOST_ANSWERING + 1;
 
 /// Reactors besides the first, started when a busy server needs them. There are
 /// none where they would only take time from the thread that runs the program.
 /// One is enough while that thread answers every request; those that answer by
-/// themselves are more.
+/// themselves leave it with little to do, and are more.
 fn other_reactors() -> usize {
     static ONE: OnceLock<bool> = OnceLock::new();
     static MORE: OnceLock<usize> = OnceLock::new();
-    if !*ONE.get_or_init(|| processors() >= PROCESSORS_FOR_TWO && start_reactor(1)) {
+    let answers_here = ANSWERS_HERE.load(Ordering::Relaxed);
+    if processors() < if answers_here { 2 } else { PROCESSORS_FOR_TWO }
+        || !*ONE.get_or_init(|| start_reactor(1))
+    {
         return 0;
     }
-    if !ANSWERS_HERE.load(Ordering::Relaxed) {
+    if !answers_here {
         return 1;
     }
     *MORE.get_or_init(|| {
-        let most = (processors() / 2).min(MOST_REACTORS);
-        1 + (2..most)
+        let answering = answering(processors());
+        1 + (2..=answering)
             .take_while(|&number| start_reactor(number))
             .count()
     })
+}
+
+/// The reactors that answer by themselves: one for each processor of a small
+/// machine, and half of them in one that has other programs to run.
+fn answering(processors: usize) -> usize {
+    (processors / 2)
+        .max(processors.min(PROCESSORS_FOR_TWO))
+        .min(MOST_ANSWERING)
 }
 
 fn start_reactor(number: usize) -> bool {
@@ -628,7 +642,9 @@ impl ConnectionPlace {
         let now = processors() > 1
             && load::is_full()
             && Self::crowded(before, open_connections())
-            && (processors() >= PROCESSORS_FOR_TWO || answer_time::is_long());
+            && (processors() >= PROCESSORS_FOR_TWO
+                || ANSWERS_HERE.load(Ordering::Relaxed)
+                || answer_time::is_long());
         if now != before
             && CROWDED
                 .compare_exchange(before, now, Ordering::AcqRel, Ordering::Relaxed)
@@ -751,6 +767,30 @@ pub(crate) mod load {
         };
     }
 
+    /// What the thread of the program would take for a request that answers
+    /// little. It is as if it had worked that much more for each one that a
+    /// reactor answered, because all of them would come back.
+    const ONE: Duration = Duration::from_micros(5);
+    /// Requests that a reactor counts by itself before it tells the others.
+    const TOGETHER: u32 = 32;
+    static ELSEWHERE: AtomicU32 = AtomicU32::new(0);
+
+    /// Notes a request that this reactor answered by itself.
+    pub(crate) fn answered_here() {
+        thread_local! {
+            static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let mine = MINE.get() + 1;
+        MINE.set(mine % TOGETHER);
+        if mine == TOGETHER {
+            ELSEWHERE.fetch_add(TOGETHER, Ordering::Relaxed);
+        }
+    }
+
+    fn answered_elsewhere() -> Duration {
+        ONE.saturating_mul(ELSEWHERE.swap(0, Ordering::Relaxed))
+    }
+
     /// Notes a request that the thread of the program is about to answer.
     pub(crate) fn request() {
         if processors() < 2 {
@@ -769,8 +809,8 @@ pub(crate) mod load {
                 return;
             };
             if let Some((start, before)) = window.start.replace((now, worked)) {
-                let part =
-                    worked.saturating_sub(before).as_secs_f64() / (now - start).as_secs_f64();
+                let worked = worked.saturating_sub(before) + answered_elsewhere();
+                let part = worked.as_secs_f64() / (now - start).as_secs_f64();
                 let was_full = window.watch.full;
                 window.watch.measured(start, now, part);
                 if window.watch.full != was_full {
@@ -1430,6 +1470,12 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20));
         }
         assert!(slept < Duration::from_millis(50), "{slept:?}");
+    }
+
+    #[test]
+    fn every_processor_of_a_small_machine_answers() {
+        let answering = [1, 2, 3, 4, 8, 18, 64].map(answering);
+        assert_eq!(answering, [1, 2, 3, 4, 4, 9, 9]);
     }
 
     #[test]
