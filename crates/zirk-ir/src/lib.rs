@@ -52,8 +52,8 @@ pub use ir::{
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
 pub use lower::{
-    constructor_symbol, contract_method_symbol, gc_roots, is_lifted, lower, lower_for_host,
-    lower_package, lower_with_packages, method_symbol,
+    constructor_symbol, contract_method_symbol, first_values_symbol, gc_roots, is_lifted, lower,
+    lower_for_host, lower_package, lower_with_packages, method_symbol, static_method_symbol,
 };
 pub use reach::leave_out_uncalled_methods;
 pub use stack_strings::stack_strings;

@@ -181,7 +181,17 @@ fn declaration(module: &Module, kind: Kind, id: u32) -> Option<(Kind, String, St
         _ => (&module.origins.enums, &module.enums[at].name),
     };
     let origin = origins.get(at).filter(|origin| !origin.is_empty())?;
-    Some((kind, origin.clone(), name.clone()))
+    Some((kind, origin.clone(), written_name(Some(origin), name)))
+}
+
+/// The name of a declaration in its source. A module that has another one with
+/// that name puts the package before it.
+pub(crate) fn written_name(origin: Option<&String>, name: &str) -> String {
+    let package = (origin.and_then(|origin| origin.split_once('/'))).map(|(package, _)| package);
+    match package {
+        Some(package) => name.replace(&zirk_sema::isolation::qualified_name(package, ""), ""),
+        None => name.to_owned(),
+    }
 }
 
 /// A module with the number of each of its types.

@@ -501,21 +501,35 @@ fn signature_key(
 
 /// A type written so that two modules, each with its own layout tables, agree
 /// on it.
-fn type_key(module: &Module, ty: IrType) -> String {
+pub(crate) fn type_key(module: &Module, ty: IrType) -> String {
     let inner = |table: &[IrType], id: u32| {
         table
             .get(id as usize)
             .map_or_else(|| "?".to_owned(), |&item| type_key(module, item))
     };
     let name = |name: Option<&String>| name.map_or("?", String::as_str).to_owned();
+    let declared = |origins: &[String], id: u32, name: Option<&String>| {
+        name.map_or_else(
+            || "?".to_owned(),
+            |name| crate::program_types::written_name(origins.get(id as usize), name),
+        )
+    };
     match ty {
         IrType::Object(id) => format!(
             "Object({})",
-            name(module.objects.get(id as usize).map(|o| &o.name))
+            declared(
+                &module.origins.objects,
+                id,
+                module.objects.get(id as usize).map(|o| &o.name)
+            )
         ),
         IrType::Contract(id) => format!(
             "Contract({})",
-            name(module.contracts.get(id as usize).map(|c| &c.name))
+            declared(
+                &module.origins.contracts,
+                id,
+                module.contracts.get(id as usize).map(|c| &c.name)
+            )
         ),
         IrType::Value(id) => format!(
             "Value({})",
@@ -523,7 +537,11 @@ fn type_key(module: &Module, ty: IrType) -> String {
         ),
         IrType::Enum(id) => format!(
             "Enum({})",
-            name(module.enums.get(id as usize).map(|e| &e.name))
+            declared(
+                &module.origins.enums,
+                id,
+                module.enums.get(id as usize).map(|e| &e.name)
+            )
         ),
         IrType::Closure(id) | IrType::Callable(id) => match module.closures.get(id as usize) {
             Some(layout) => format!(

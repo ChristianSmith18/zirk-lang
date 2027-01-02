@@ -925,6 +925,11 @@ pub struct Module {
     /// such a module.
     #[serde(skip)]
     pub too_many_instances: bool,
+    /// Set when the classes of a package and the program that uses it are
+    /// compiled apart. A first value that is not a literal is then given by a
+    /// function of the class, which only the package can write.
+    #[serde(skip)]
+    pub linked_apart: bool,
 }
 
 /// The package of each declaration, in the order of the lists of the module.

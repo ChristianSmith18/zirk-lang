@@ -2293,6 +2293,21 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// Makes every call to a method that a subclass may redefine look for the
+    /// redefinition: the code that uses a package can add subclasses that were
+    /// not there when the package was compiled.
+    pub fn expect_subclasses_outside(&mut self) {
+        let open = |class: &&mut ClassType| class.shared && !class.is_final;
+        for class in self.classes.iter_mut().filter(open) {
+            for method in &mut class.methods {
+                method.overridden |= !method.is_static
+                    && !method.is_final
+                    && method.visibility != Visibility::Private
+                    && method.type_params.is_empty();
+            }
+        }
+    }
+
     /// The nearest class that `id` extends with a written constructor: the one
     /// that runs when `id` is built without one of its own.
     pub fn base_with_constructor(&self, id: u32) -> Option<u32> {

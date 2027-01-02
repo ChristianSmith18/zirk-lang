@@ -70,6 +70,7 @@ impl<'a> Scan<'a> {
             called_from_outside: _,
             // Rejected before code is generated.
             too_many_instances: _,
+            linked_apart: _,
             // Read before this, to know which types are the same.
             origins: _,
             program_types,

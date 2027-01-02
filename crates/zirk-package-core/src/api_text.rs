@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 
 use crate::api::{
-    PackageError, PortableApi, TypedApiGenericParameter, TypedApiParameter, api_type_syntax,
+    PackageError, PortableApi, TypedApiDeclaration, TypedApiGenericParameter, TypedApiParameter,
+    api_type_syntax,
 };
 use zirk_ast::{Expr, Param, Program, UnaryOp};
 use zirk_diagnostics::{DiagnosticSink, SourceFile};
@@ -39,7 +40,7 @@ pub(crate) fn validate(api: &PortableApi) -> Result<(), PackageError> {
         }
     }
     check.names(api.module_reexports.iter().map(|item| &item.name))?;
-    for declaration in &api.declarations {
+    for declaration in (api.declarations.iter()).flat_map(TypedApiDeclaration::with_nested) {
         if declaration.module_path.len() > MAX_MODULE_DEPTH {
             return Err(PackageError(format!(
                 "API declaration `{}` is nested in more than {MAX_MODULE_DEPTH} modules",
@@ -184,12 +185,14 @@ fn records(api: &PortableApi) -> HashSet<&str> {
         .filter(|class| {
             let mut constructors = (class.members.iter()).filter(|it| it.kind == "constructor");
             class.kind == "class"
+                && class.visibility == "public"
                 && class.module_path.is_empty()
                 && class.type_parameters.is_empty()
                 && class.extends.is_none()
                 && is_alone(&class.name)
                 && constructors.next().is_some_and(|constructor| {
-                    !constructor.parameters.is_empty()
+                    constructor.visibility == "public"
+                        && !constructor.parameters.is_empty()
                         && (constructor.parameters.iter())
                             .all(|parameter| parameter.promoted_visibility.is_some())
                 })

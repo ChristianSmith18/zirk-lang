@@ -135,11 +135,15 @@ fn run_frontend_checking(
     let inputs = crate::reuse::loaded_inputs(&loaded.sources);
     let package_framework_metadata = load_package_framework_metadata(&loaded, sink)?;
 
+    let renames = (loaded.units.iter())
+        .map(|unit| (unit.program.span.file, unit.renames.clone()))
+        .collect();
     let mut program = merge(&mut loaded, sink);
     if let Err(error) = crate::zpkg::load_portable_generic_templates(
         &mut program,
         &mut loaded.sources,
         &loaded.module_roots,
+        &renames,
     ) {
         sink.emit(
             zirk_diagnostics::Diagnostic::error(

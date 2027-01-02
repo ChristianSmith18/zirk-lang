@@ -59,6 +59,7 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
         set_types: Vec::new(),
         externs: Vec::new(),
         too_many_instances: false,
+        linked_apart: false,
     }
 }
 
@@ -3013,6 +3014,7 @@ fn a_binary_operation_between_different_types_is_rejected() {
         set_types: Vec::new(),
         externs: Vec::new(),
         too_many_instances: false,
+        linked_apart: false,
     };
 
     let errors = errors_of(&module);

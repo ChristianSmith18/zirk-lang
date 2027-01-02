@@ -10,26 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::project::ProjectError;
 use zirk_ast::{ClassDecl, ContractDecl, EnumDecl, TypeAliasDecl, TypeParam, TypeRef};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableSourceRange {
-    pub file: String,
-    pub start: u32,
-    pub end: u32,
-    /// One-based source coordinates are retained so source-free consumers can
-    /// display an origin without having the package source text.
-    #[serde(default)]
-    pub start_line: u32,
-    #[serde(default)]
-    pub start_column: u32,
-}
-
 const MAGIC: &[u8; 4] = b"ZPKG";
 const FORMAT_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
+pub use zirk_package_core::api::{
+    PortableApi, PortableImportName, PortableModuleImport, PortableModuleReexport,
+    PortableSourceFile, PortableSourceMap, PortableSourceRange, TypedApiDeclaration,
+    TypedApiGenericParameter, TypedApiMember, TypedApiParameter, TypedApiVariant,
+};
 use zirk_package_core::decorators::{DECORATORS_ENTRY, DECORATORS_KIND, PortableDecorators};
 pub use zirk_package_core::{ArtifactEntry, ArtifactIndex, VerifiedArtifact};
 pub const MAX_INDEX_BYTES: usize = zirk_package_core::MAX_INDEX_BYTES;
@@ -38,19 +29,6 @@ pub const MAX_ENTRY_BYTES: usize = zirk_package_core::MAX_ENTRY_BYTES;
 pub const MAX_TOTAL_BYTES: usize = zirk_package_core::MAX_TOTAL_BYTES;
 pub const MAX_PATH_BYTES: usize = zirk_package_core::MAX_PATH_BYTES;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableApi {
-    pub schema_version: u16,
-    pub package: String,
-    pub version: String,
-    pub fingerprint: String,
-    #[serde(default)]
-    pub module_imports: Vec<PortableModuleImport>,
-    pub module_reexports: Vec<PortableModuleReexport>,
-    pub declarations: Vec<TypedApiDeclaration>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImportedDecoratorDiagnosticOrigin {
     generated_file: String,
@@ -58,30 +36,6 @@ struct ImportedDecoratorDiagnosticOrigin {
     generated_end_line: u32,
     message: String,
     location: zirk_diagnostics::Location,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableModuleImport {
-    pub source_file: String,
-    pub source_kind: String,
-    pub source_path: String,
-    pub names: Vec<PortableImportName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableImportName {
-    pub name: String,
-    pub alias: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableModuleReexport {
-    pub name: String,
-    pub source_path: String,
-    pub source_file: String,
 }
 
 #[cfg(feature = "backend")]
@@ -153,6 +107,7 @@ pub enum PortableGenericDeclaration {
     ClassMethod(zirk_ast::MethodDecl),
     Constructor(zirk_ast::ConstructDecl),
     ContractMethod(zirk_ast::MethodDecl),
+    Field(zirk_ast::FieldDecl),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,25 +143,6 @@ pub struct PortableFrameworkMetadata {
     pub schema_version: u16,
     pub package: String,
     pub records: Vec<PortableFrameworkRecord>,
-    /// What an earlier Zirk wrote in every package for its mapping of tables.
-    #[serde(
-        default,
-        rename = "persistence_mappings",
-        skip_serializing,
-        deserialize_with = "no_table_mappings"
-    )]
-    pub retired_table_mappings: (),
-}
-
-/// Zirk no longer maps tables, and almost every package has an empty list.
-fn no_table_mappings<'de, D: serde::Deserializer<'de>>(mappings: D) -> Result<(), D::Error> {
-    let mappings = Vec::<serde::de::IgnoredAny>::deserialize(mappings)?;
-    if mappings.is_empty() {
-        return Ok(());
-    }
-    Err(serde::de::Error::custom(
-        "the package maps classes to tables with the metadata schema `persistence`, which Zirk no longer has; take that out of its decorators and create it again with this version of Zirk, or ask its author for a newer one",
-    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,110 +213,6 @@ pub enum PortableFrameworkValue {
         field_types: Vec<(String, String)>,
         fields: Vec<(String, PortableFrameworkValue)>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableSourceMap {
-    pub schema_version: u16,
-    pub files: Vec<PortableSourceFile>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableSourceFile {
-    pub path: String,
-    pub length: u64,
-    pub sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypedApiDeclaration {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub module_path: Vec<String>,
-    pub visibility: String,
-    pub signature: String,
-    pub type_parameters: Vec<TypedApiGenericParameter>,
-    pub parameters: Vec<TypedApiParameter>,
-    pub returns: Option<String>,
-    pub throws: Vec<String>,
-    pub capabilities: Vec<String>,
-    pub mutability: Option<String>,
-    pub is_static: bool,
-    #[serde(default)]
-    pub extends: Option<String>,
-    #[serde(default)]
-    pub implements: Vec<String>,
-    pub members: Vec<TypedApiMember>,
-    pub variants: Vec<TypedApiVariant>,
-    pub documentation: Option<String>,
-    pub source: PortableSourceRange,
-    pub generated_by: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypedApiGenericParameter {
-    pub name: String,
-    pub variance: String,
-    pub constraints: Vec<String>,
-    pub default: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypedApiParameter {
-    pub name: String,
-    pub ty: String,
-    pub optional: bool,
-    pub variadic: bool,
-    pub has_default: bool,
-    #[serde(default)]
-    pub default_value: Option<String>,
-    #[serde(default)]
-    pub promoted_visibility: Option<String>,
-    #[serde(default)]
-    pub promoted_mutability: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypedApiMember {
-    pub kind: String,
-    pub name: String,
-    pub visibility: String,
-    pub signature: String,
-    pub parameters: Vec<TypedApiParameter>,
-    pub returns: Option<String>,
-    pub throws: Vec<String>,
-    pub capabilities: Vec<String>,
-    pub type_parameters: Vec<TypedApiGenericParameter>,
-    pub mutability: Option<String>,
-    pub is_static: bool,
-    #[serde(default)]
-    pub has_default: bool,
-    #[serde(default)]
-    pub default_value: Option<String>,
-    #[serde(default)]
-    pub is_abstract: bool,
-    #[serde(default)]
-    pub is_override: bool,
-    #[serde(default)]
-    pub is_final: bool,
-    #[serde(default)]
-    pub constructor_index: Option<u32>,
-    pub source: PortableSourceRange,
-    pub generated_by: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypedApiVariant {
-    pub name: String,
-    pub fields: Vec<TypedApiParameter>,
 }
 
 pub fn encode(
@@ -625,10 +457,7 @@ pub fn build_portable_api(
     });
     module_reexports.dedup();
     for declaration in &mut declarations {
-        declaration.source = remap_api_range(declaration.source.clone(), package);
-        for member in &mut declaration.members {
-            member.source = remap_api_range(member.source.clone(), package);
-        }
+        canonicalize_declaration(declaration, package);
     }
     declarations
         .retain(|declaration| package_relative_api_path(&declaration.source.file, package).is_ok());
@@ -667,27 +496,6 @@ pub fn build_portable_api(
             && left.module_path == right.module_path
             && left.source == right.source
     });
-    for declaration in &mut declarations {
-        declaration.members.sort_by(|left, right| {
-            (
-                &left.kind,
-                &left.name,
-                left.constructor_index.unwrap_or(u32::MAX),
-                &left.signature,
-            )
-                .cmp(&(
-                    &right.kind,
-                    &right.name,
-                    right.constructor_index.unwrap_or(u32::MAX),
-                    &right.signature,
-                ))
-        });
-        declaration
-            .variants
-            .sort_by(|left, right| left.name.cmp(&right.name));
-        declaration.generated_by.sort();
-        declaration.generated_by.dedup();
-    }
     if let Some(initializer) = (declarations.iter()).find(|declaration| {
         declaration
             .name
@@ -708,6 +516,21 @@ pub fn build_portable_api(
         module_reexports,
         declarations,
     })
+}
+
+/// Writes a declaration the same way on every machine. Its members and variants
+/// keep the order of the source, which is the one of the compiled code.
+fn canonicalize_declaration(declaration: &mut TypedApiDeclaration, package: &str) {
+    declaration.source = remap_api_range(declaration.source.clone(), package);
+    for member in &mut declaration.members {
+        member.source = remap_api_range(member.source.clone(), package);
+    }
+    (declaration.members).sort_by(|left, right| left.kind.cmp(&right.kind));
+    declaration.generated_by.sort();
+    declaration.generated_by.dedup();
+    for nested in &mut declaration.nested {
+        canonicalize_declaration(nested, package);
+    }
 }
 
 /// The names that a program gives to its classes, contracts, enums and
@@ -798,6 +621,38 @@ fn portable_function_abi_fingerprint(function: &zirk_ir::Function) -> Result<Str
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
+/// Every function of a class, also the ones that only the package can name:
+/// the program writes the table of methods of the objects it creates.
+#[cfg(feature = "backend")]
+fn add_class_exports(
+    class: &TypedApiDeclaration,
+    outside: &str,
+    add: &mut impl FnMut(String, String) -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
+    let name = format!("{outside}{}", class.name);
+    for member in class.members.iter().filter(|member| !member.is_abstract) {
+        let symbol = match member.kind.as_str() {
+            "method" if !member.type_parameters.is_empty() => continue,
+            "method" if member.is_static => zirk_ir::static_method_symbol(&name, &member.name),
+            "method" => zirk_ir::method_symbol(&name, &member.name),
+            "constructor" => {
+                let Some(index) = member.constructor_index else {
+                    continue;
+                };
+                zirk_ir::constructor_symbol(&name, index as usize)
+            }
+            _ => continue,
+        };
+        add(symbol.clone(), symbol)?;
+    }
+    let first_values = zirk_ir::first_values_symbol(&name);
+    add(first_values.clone(), first_values)?;
+    for nested in &class.nested {
+        add_class_exports(nested, &format!("{name}."), add)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "backend")]
 pub(crate) fn build_portable_ir_exports(
     api: &PortableApi,
@@ -829,33 +684,7 @@ pub(crate) fn build_portable_ir_exports(
                 add(declaration.name.clone(), declaration.name.clone())?;
             }
             "class" | "abstract class" => {
-                for member in &declaration.members {
-                    if member.visibility != "public" || member.is_abstract {
-                        continue;
-                    }
-                    if member.kind == "method" && member.type_parameters.is_empty() {
-                        let symbol = if member.is_static {
-                            format!("{}$static${}", declaration.name, member.name)
-                        } else {
-                            format!("{}${}", declaration.name, member.name)
-                        };
-                        add(symbol.clone(), symbol)?;
-                    }
-                }
-                let mut constructors = declaration
-                    .members
-                    .iter()
-                    .filter(|member| member.kind == "constructor" && member.visibility == "public")
-                    .collect::<Vec<_>>();
-                constructors.sort_by_key(|member| member.constructor_index);
-                for (client_index, member) in constructors.into_iter().enumerate() {
-                    if let Some(package_index) = member.constructor_index {
-                        add(
-                            format!("{}$construct${client_index}", declaration.name),
-                            format!("{}$construct${package_index}", declaration.name),
-                        )?;
-                    }
-                }
+                add_class_exports(declaration, "", &mut add)?;
             }
             _ => {}
         }
@@ -1234,7 +1063,6 @@ fn build_portable_framework_metadata(
             project_root,
             package,
         )?,
-        retired_table_mappings: (),
     };
     validate_portable_framework_metadata(&metadata, package, None)?;
     Ok(metadata)
@@ -1283,12 +1111,13 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
     }
 
     let mut sink = zirk_diagnostics::DiagnosticSink::default();
-    let frontend = crate::frontend::run_frontend(project_root, &mut sink).ok_or_else(|| {
+    let mut frontend = crate::frontend::run_frontend(project_root, &mut sink).ok_or_else(|| {
         ProjectError(format!(
             "package frontend validation failed:\n{}",
             crate::frontend::render(&sink, false, zirk_diagnostics::Color::Never)
         ))
     })?;
+    frontend.checked.expect_subclasses_outside();
     let mut module = zirk_ir::lower_package(&frontend.program, &frontend.checked);
     module.origins = crate::program_types::origins(
         &module,
@@ -1732,10 +1561,10 @@ fn collect_generic_templates_program(
             declaration: PortableGenericDeclaration::Function(function.clone()),
         });
     }
-    for class in program.classes.iter().filter(|class| class.shared) {
+    for class in &program.classes {
         collect_class_generic_templates(class, module_path, source_paths, output);
     }
-    for contract in program.contracts.iter().filter(|contract| contract.shared) {
+    for contract in &program.contracts {
         let generic_contract = !contract.type_params.is_empty();
         for method in &contract.methods {
             if method.body.is_none() || (!generic_contract && method.type_params.is_empty()) {
@@ -1770,11 +1599,11 @@ fn collect_class_generic_templates(
     output: &mut Vec<PortableGenericTemplate>,
 ) {
     let generic_class = !class.type_params.is_empty();
-    for method in class.methods.iter().filter(|method| {
-        method.visibility == zirk_ast::Visibility::Public
-            && method.body.is_some()
-            && (generic_class || !method.type_params.is_empty())
-    }) {
+    for method in class
+        .methods
+        .iter()
+        .filter(|method| method.body.is_some() && (generic_class || !method.type_params.is_empty()))
+    {
         let Some((source_file, _)) = source_paths.get(&method.span.file.0) else {
             continue;
         };
@@ -1789,12 +1618,7 @@ fn collect_class_generic_templates(
         });
     }
     if generic_class {
-        for (index, constructor) in class
-            .constructors
-            .iter()
-            .enumerate()
-            .filter(|(_, constructor)| constructor.visibility == zirk_ast::Visibility::Public)
-        {
+        for (index, constructor) in class.constructors.iter().enumerate() {
             let Some((source_file, _)) = source_paths.get(&constructor.span.file.0) else {
                 continue;
             };
@@ -1802,17 +1626,30 @@ fn collect_class_generic_templates(
                 module_path: module_path.to_vec(),
                 owner: Some(class.name.name.clone()),
                 name: "construct".into(),
-                constructor_index: Some(
-                    class.constructors[..index]
-                        .iter()
-                        .filter(|candidate| candidate.visibility == zirk_ast::Visibility::Public)
-                        .count() as u32,
-                ),
+                constructor_index: Some(index as u32),
                 source_file: source_file.clone(),
                 source_file_id: constructor.span.file.0,
                 declaration: PortableGenericDeclaration::Constructor(constructor.clone()),
             });
         }
+    }
+    // Each instance is compiled in the program, with the first values of its
+    // fields.
+    let fields = (class.fields.iter())
+        .filter(|field| generic_class && !field.is_static && field.default.is_some());
+    for field in fields {
+        let Some((source_file, _)) = source_paths.get(&field.span.file.0) else {
+            continue;
+        };
+        output.push(PortableGenericTemplate {
+            module_path: module_path.to_vec(),
+            owner: Some(class.name.name.clone()),
+            name: field.name.name.clone(),
+            constructor_index: None,
+            source_file: source_file.clone(),
+            source_file_id: field.span.file.0,
+            declaration: PortableGenericDeclaration::Field(field.clone()),
+        });
     }
     for nested in &class.nested {
         collect_class_generic_templates(nested, module_path, source_paths, output);
@@ -1865,6 +1702,7 @@ pub(crate) fn load_portable_generic_templates(
     program: &mut zirk_ast::Program,
     sources: &mut zirk_diagnostics::SourceMap,
     module_roots: &crate::modules::ModuleRoots,
+    renames: &std::collections::HashMap<zirk_diagnostics::FileId, zirk_parser::Renames>,
 ) -> Result<(), ProjectError> {
     let mut packages = module_roots.precompiled.iter().collect::<Vec<_>>();
     packages.sort_by(|left, right| left.0.cmp(right.0));
@@ -1972,6 +1810,10 @@ pub(crate) fn load_portable_generic_templates(
                 )));
             }
             remap_generic_template_file_ids(&mut template.declaration, &file_ids)?;
+            let file = zirk_diagnostics::FileId(file_ids[&template.source_file_id]);
+            if let Some(renames) = renames.get(&file) {
+                rename_generic_template(&mut template.declaration, renames)?;
+            }
             if !replace_generic_template(program, sources, package_name, &template) {
                 return Err(ProjectError(format!(
                     "generic template `{}` has no matching public API declaration in `{package_name}`",
@@ -1999,6 +1841,49 @@ fn generic_template_source_matches(
     Path::new(source.name()).ends_with(Path::new(relative))
 }
 
+/// Whether a declaration was written with this name. A program that has another
+/// one with it reads the one of the package under a name of its own.
+fn is_called(declaration: &zirk_ast::Ident, name: Option<&str>) -> bool {
+    Some(zirk_ast::declared_name(&declaration.name)) == name
+}
+
+/// Gives the identifiers of a template the names that the file it belongs to
+/// reads them under, as the parser does with the ones after no dot.
+fn rename_generic_template(
+    declaration: &mut PortableGenericDeclaration,
+    renames: &zirk_parser::Renames,
+) -> Result<(), ProjectError> {
+    fn rename(value: &mut serde_json::Value, renames: &zirk_parser::Renames) {
+        match value {
+            serde_json::Value::Array(values) => {
+                values.iter_mut().for_each(|value| rename(value, renames));
+            }
+            serde_json::Value::Object(fields) => {
+                let is_member = fields.contains_key("object");
+                for (key, value) in fields {
+                    if key != "name" || value.is_object() && !is_member {
+                        rename(value, renames);
+                    } else if let serde_json::Value::String(name) = value {
+                        let end = name.find('.').unwrap_or(name.len());
+                        if let Some(to) = renames.get(&name[..end]) {
+                            name.replace_range(..end, to);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let failed = |error| ProjectError(format!("could not read generic template: {error}"));
+    let mut value = serde_json::to_value(&*declaration).map_err(failed)?;
+    rename(&mut value, renames);
+    *declaration = serde_json::from_value(value).map_err(failed)?;
+    Ok(())
+}
+
 fn replace_generic_template(
     program: &mut zirk_ast::Program,
     sources: &zirk_diagnostics::SourceMap,
@@ -2016,7 +1901,7 @@ fn replace_generic_template(
         match &template.declaration {
             PortableGenericDeclaration::Function(declaration) => {
                 for function in &mut program.functions {
-                    if function.name.name == template.name
+                    if is_called(&function.name, Some(&template.name))
                         && generic_template_source_matches(
                             sources,
                             function.span.file,
@@ -2052,9 +1937,19 @@ fn replace_generic_template(
                     );
                 }
             }
+            PortableGenericDeclaration::Field(declaration) => {
+                replace_class_field(
+                    &mut program.classes,
+                    sources,
+                    package,
+                    template,
+                    declaration,
+                    replaced,
+                );
+            }
             PortableGenericDeclaration::ContractMethod(declaration) => {
                 for contract in &mut program.contracts {
-                    if contract.name.name != template.owner.as_deref().unwrap_or_default()
+                    if !is_called(&contract.name, template.owner.as_deref())
                         || !generic_template_source_matches(
                             sources,
                             contract.span.file,
@@ -2090,7 +1985,7 @@ fn replace_class_method(
     replaced: &mut bool,
 ) {
     for class in classes {
-        if class.name.name == template.owner.as_deref().unwrap_or_default()
+        if is_called(&class.name, template.owner.as_deref())
             && generic_template_source_matches(
                 sources,
                 class.span.file,
@@ -2116,6 +2011,41 @@ fn replace_class_method(
     }
 }
 
+fn replace_class_field(
+    classes: &mut [zirk_ast::ClassDecl],
+    sources: &zirk_diagnostics::SourceMap,
+    package: &str,
+    template: &PortableGenericTemplate,
+    declaration: &zirk_ast::FieldDecl,
+    replaced: &mut bool,
+) {
+    for class in classes {
+        if is_called(&class.name, template.owner.as_deref())
+            && generic_template_source_matches(
+                sources,
+                class.span.file,
+                package,
+                &template.source_file,
+            )
+        {
+            for field in &mut class.fields {
+                if field.name.name == template.name {
+                    *field = declaration.clone();
+                    *replaced = true;
+                }
+            }
+        }
+        replace_class_field(
+            &mut class.nested,
+            sources,
+            package,
+            template,
+            declaration,
+            replaced,
+        );
+    }
+}
+
 fn replace_class_constructor(
     classes: &mut [zirk_ast::ClassDecl],
     sources: &zirk_diagnostics::SourceMap,
@@ -2126,7 +2056,7 @@ fn replace_class_constructor(
     replaced: &mut bool,
 ) {
     for class in classes {
-        if class.name.name == template.owner.as_deref().unwrap_or_default()
+        if is_called(&class.name, template.owner.as_deref())
             && generic_template_source_matches(
                 sources,
                 class.span.file,
@@ -2472,7 +2402,7 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
             }
         }
     }
-    for declaration in &api.declarations {
+    for declaration in (api.declarations.iter()).flat_map(TypedApiDeclaration::with_nested) {
         validate_api_range(&declaration.source, &api.package, &source_paths)?;
         for member in &declaration.members {
             validate_api_range(&member.source, &api.package, &source_paths)?;
@@ -2499,7 +2429,7 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
         .iter()
         .map(|origin| origin.id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    for declaration in &api.declarations {
+    for declaration in (api.declarations.iter()).flat_map(TypedApiDeclaration::with_nested) {
         for id in &declaration.generated_by {
             if !origin_ids.contains(id.as_str()) {
                 return Err(ProjectError(format!(
@@ -3693,6 +3623,11 @@ fn validate_portable_generic_templates(
                 if template.name == "construct"
                     && template.owner.is_some()
                     && template.constructor_index.is_some() => {}
+            PortableGenericDeclaration::Field(field)
+                if field.name.name == template.name
+                    && template.owner.is_some()
+                    && template.constructor_index.is_none()
+                    && field.default.is_some() => {}
             PortableGenericDeclaration::ContractMethod(method)
                 if method.name.name == template.name
                     && template.owner.is_some()
@@ -4067,6 +4002,7 @@ fn collect_api_program(
             extends: None,
             implements: Vec::new(),
             members: Vec::new(),
+            nested: Vec::new(),
             variants: Vec::new(),
             documentation: documentation
                 .get(&format!("fn {}", function.name.name))
@@ -4076,7 +4012,9 @@ fn collect_api_program(
             generated_by: origins_for_span(sources, origins, function.span),
         });
     }
-    for class in program.classes.iter().filter(|class| class.shared) {
+    // The types that a module keeps for itself go too: a shared one can hold
+    // them, extend them, or be extended by them.
+    for class in &program.classes {
         output.push(api_class(
             class,
             checked,
@@ -4085,20 +4023,8 @@ fn collect_api_program(
             documentation,
             module_path,
         ));
-        for nested in &class.nested {
-            if nested.shared {
-                output.push(api_class(
-                    nested,
-                    checked,
-                    sources,
-                    origins,
-                    documentation,
-                    module_path,
-                ));
-            }
-        }
     }
-    for contract in program.contracts.iter().filter(|contract| contract.shared) {
+    for contract in &program.contracts {
         output.push(api_contract(
             contract,
             checked,
@@ -4108,11 +4034,7 @@ fn collect_api_program(
             module_path,
         ));
     }
-    for enumeration in program
-        .enums
-        .iter()
-        .filter(|enumeration| enumeration.shared)
-    {
+    for enumeration in &program.enums {
         output.push(api_enum(
             enumeration,
             sources,
@@ -4121,7 +4043,7 @@ fn collect_api_program(
             module_path,
         ));
     }
-    for alias in program.type_aliases.iter().filter(|alias| alias.shared) {
+    for alias in &program.type_aliases {
         output.push(api_alias(
             alias,
             sources,
@@ -4145,6 +4067,10 @@ fn collect_api_program(
     }
 }
 
+fn shared_visibility(shared: bool) -> String {
+    if shared { "public" } else { "private" }.into()
+}
+
 fn api_class(
     class: &ClassDecl,
     checked: &zirk_sema::CheckedProgram,
@@ -4155,10 +4081,14 @@ fn api_class(
 ) -> TypedApiDeclaration {
     let mut members = Vec::new();
     let checked_class = checked.classes.iter().find(|info| info.span == class.span);
+    // Whoever creates one with a constructor does not see the first values, and
+    // asks the package for them.
+    let has_hidden_values = !class.shared || !class.constructors.is_empty();
+    // A static field is not part of an object.
     for field in class
         .fields
         .iter()
-        .filter(|field| field.visibility == zirk_ast::Visibility::Public)
+        .filter(|field| !field.is_static || field.visibility == zirk_ast::Visibility::Public)
     {
         let field_info = checked_class.and_then(|info| {
             info.fields
@@ -4170,6 +4100,8 @@ fn api_class(
             |info| checked.describe_type(info.ty),
         );
         let mutability = field_info.map_or(field.mutability, |info| info.mutability);
+        let given_by_package = !field.is_static
+            && (has_hidden_values || field.visibility != zirk_ast::Visibility::Public);
         members.push(TypedApiMember {
             kind: "field".into(),
             name: field.name.name.clone(),
@@ -4195,7 +4127,9 @@ fn api_class(
             ),
             is_static: field.is_static,
             has_default: field.default.is_some(),
-            default_value: field.default.as_ref().and_then(portable_literal_expr),
+            default_value: (field.default.as_ref())
+                .filter(|it| !given_by_package || !matches!(it, zirk_ast::Expr::Call(_)))
+                .and_then(portable_literal_expr),
             is_abstract: false,
             is_override: false,
             is_final: false,
@@ -4208,11 +4142,7 @@ fn api_class(
         .constructors
         .iter()
         .flat_map(|constructor| &constructor.params)
-        .filter(|parameter| {
-            parameter
-                .promoted
-                .is_some_and(|promoted| promoted.visibility == zirk_ast::Visibility::Public)
-        })
+        .filter(|parameter| parameter.promoted.is_some())
     {
         let promoted = parameter.promoted.expect("filtered promoted parameter");
         let field_info = checked_class.and_then(|info| {
@@ -4254,11 +4184,7 @@ fn api_class(
             generated_by: origins_for_span(sources, origins, parameter.name.span),
         });
     }
-    for method in class
-        .methods
-        .iter()
-        .filter(|method| method.visibility == zirk_ast::Visibility::Public)
-    {
+    for method in &class.methods {
         let method_info = checked_class.and_then(|info| {
             info.methods.iter().find(|candidate| {
                 candidate.span == method.span && candidate.name == method.name.name
@@ -4330,11 +4256,7 @@ fn api_class(
             generated_by: origins_for_span(sources, origins, method.span),
         });
     }
-    for constructor in class
-        .constructors
-        .iter()
-        .filter(|constructor| constructor.visibility == zirk_ast::Visibility::Public)
-    {
+    for constructor in &class.constructors {
         let constructor_index = class
             .constructors
             .iter()
@@ -4388,9 +4310,10 @@ fn api_class(
         kind: "class".into(),
         name: class.name.name.clone(),
         module_path: module_path.to_vec(),
-        visibility: "public".into(),
+        visibility: shared_visibility(class.shared),
         signature: format!(
-            "{}{} {}{}",
+            "{}{}{} {}{}",
+            if class.is_inner { "inner " } else { "" },
             class.kind.as_str(),
             if class.is_final { " final" } else { "" },
             class.name.name,
@@ -4406,6 +4329,18 @@ fn api_class(
         extends: class.extends.as_ref().map(|base| base.name.clone()),
         implements: class.implements.iter().map(type_ref_text).collect(),
         members,
+        nested: (class.nested.iter())
+            .map(|nested| {
+                api_class(
+                    nested,
+                    checked,
+                    sources,
+                    origins,
+                    documentation,
+                    module_path,
+                )
+            })
+            .collect(),
         variants: Vec::new(),
         documentation: documentation
             .get(&format!("class {}", class.name.name))
@@ -4548,7 +4483,7 @@ fn api_contract(
         kind: contract.kind.as_str().into(),
         name: contract.name.name.clone(),
         module_path: module_path.to_vec(),
-        visibility: "public".into(),
+        visibility: shared_visibility(contract.shared),
         signature: format!(
             "{} {}{}",
             contract.kind.as_str(),
@@ -4565,6 +4500,7 @@ fn api_contract(
         extends: None,
         implements: contract.implements.iter().map(type_ref_text).collect(),
         members,
+        nested: Vec::new(),
         variants: Vec::new(),
         documentation: documentation
             .get(&format!("class {}", contract.name.name))
@@ -4608,7 +4544,7 @@ fn api_enum(
         kind: "enum".into(),
         name: enumeration.name.name.clone(),
         module_path: module_path.to_vec(),
-        visibility: "public".into(),
+        visibility: shared_visibility(enumeration.shared),
         signature: format!(
             "enum {}{}",
             enumeration.name.name,
@@ -4624,6 +4560,7 @@ fn api_enum(
         extends: None,
         implements: Vec::new(),
         members: Vec::new(),
+        nested: Vec::new(),
         variants,
         documentation: documentation
             .get(&format!("enum {}", enumeration.name.name))
@@ -4646,7 +4583,7 @@ fn api_alias(
         kind: "type".into(),
         name: alias.name.name.clone(),
         module_path: module_path.to_vec(),
-        visibility: "public".into(),
+        visibility: shared_visibility(alias.shared),
         signature: format!(
             "type {}{} = {}",
             alias.name.name,
@@ -4663,6 +4600,7 @@ fn api_alias(
         extends: None,
         implements: Vec::new(),
         members: Vec::new(),
+        nested: Vec::new(),
         variants: Vec::new(),
         documentation: documentation
             .get(&format!("type {}", alias.name.name))
@@ -4875,16 +4813,6 @@ fn api_generic_suffix(parameters: &[TypedApiGenericParameter]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     )
-}
-
-impl TypedApiGenericParameter {
-    fn variance_prefix(&self) -> &'static str {
-        match self.variance.as_str() {
-            "in" => "in ",
-            "out" => "out ",
-            _ => "",
-        }
-    }
 }
 
 fn api_parameters_text(parameters: &[TypedApiParameter]) -> String {
@@ -5282,25 +5210,8 @@ fn generate_api_shims(
     let decorators = decorators
         .map(|bytes| decode_decorators(bytes, &api.package, &api.version, source_map))
         .transpose()?;
-    let api = serde_json::from_value(
-        serde_json::to_value(api)
-            .map_err(|error| ProjectError(format!("could not encode portable API: {error}")))?,
-    )
-    .map_err(|error| ProjectError(format!("could not decode portable API: {error}")))?;
-    zirk_package_core::api::generate_api_shims_with_origins(
-        &api,
-        &core_source_map(source_map)?,
-        decorators.as_ref(),
-    )
-    .map_err(|error| ProjectError(error.0))
-}
-
-fn core_source_map(
-    source_map: &PortableSourceMap,
-) -> Result<zirk_package_core::api::PortableSourceMap, ProjectError> {
-    serde_json::to_value(source_map)
-        .and_then(serde_json::from_value)
-        .map_err(|error| ProjectError(format!("could not convert source map: {error}")))
+    zirk_package_core::api::generate_api_shims_with_origins(api, source_map, decorators.as_ref())
+        .map_err(|error| ProjectError(error.0))
 }
 
 fn decode_decorators(
@@ -5309,13 +5220,8 @@ fn decode_decorators(
     version: &str,
     source_map: &PortableSourceMap,
 ) -> Result<PortableDecorators, ProjectError> {
-    zirk_package_core::decorators::decode_decorators(
-        bytes,
-        package,
-        version,
-        &core_source_map(source_map)?,
-    )
-    .map_err(|error| ProjectError(error.0))
+    zirk_package_core::decorators::decode_decorators(bytes, package, version, source_map)
+        .map_err(|error| ProjectError(error.0))
 }
 
 pub(crate) fn attach_imported_decorator_origins(

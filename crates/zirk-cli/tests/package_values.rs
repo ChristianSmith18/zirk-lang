@@ -158,21 +158,45 @@ stdout.println(port()?.number());
 /// Creates a package from `library`, and runs `program` with it in both kinds
 /// of build.
 fn run_with_package(name: &str, library: &str, program: &str) -> Vec<String> {
+    run_with_packages(name, &[("values", library)], program)
+}
+
+/// Like [`run_with_package`], with packages that can use the ones before them.
+fn run_with_packages(name: &str, libraries: &[(&str, &str)], program: &str) -> Vec<String> {
     let zirk = Path::new(env!("CARGO_BIN_EXE_zirk"));
     let it = Workspace::new(name);
-    it.write(
-        "values/.zkinit",
-        "project { name: \"acme.values\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
-    );
-    it.write("values/src/package.zrk", library);
-    it.run(
-        "values",
-        zirk,
-        &["package", "create", ".", "--output", "../values.zpkg"],
-    );
+    let dependencies = |libraries: &[(&str, &str)]| {
+        let each = libraries.iter().map(|(library, _)| {
+            format!("acme.{library}: {{ from: \"path:../{library}.zpkg\"; version: \"=1.0.0\"; }}")
+        });
+        let each = each.collect::<Vec<_>>().join(" ");
+        format!("dependencies {{ {each} }}\n")
+    };
+    for (at, (library, source)) in libraries.iter().enumerate() {
+        it.write(
+            &format!("{library}/.zkinit"),
+            &format!(
+                "project {{ name: \"acme.{library}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{}",
+                dependencies(&libraries[..at])
+            ),
+        );
+        it.write(&format!("{library}/src/package.zrk"), source);
+        if at > 0 {
+            it.run(library, zirk, &["install"]);
+        }
+        let output = format!("../{library}.zpkg");
+        it.run(
+            library,
+            zirk,
+            &["package", "create", ".", "--output", &output],
+        );
+    }
     it.write(
         "app/.zkinit",
-        "project { name: \"app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.values: { from: \"path:../values.zpkg\"; version: \"=1.0.0\"; } }\n",
+        &format!(
+            "project {{ name: \"app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }}\n{}",
+            dependencies(libraries)
+        ),
     );
     it.write("app/src/main.zrk", program);
     it.run("app", zirk, &["install"]);
@@ -229,4 +253,255 @@ fn a_package_with_loose_statements_is_not_created() {
         "{error}"
     );
     assert!(!it.0.join("values.zpkg").exists());
+}
+
+/// Classes whose members are in an order of their own, with some that only the
+/// package can name.
+const SHAPES: &str = r#"package acme.values;
+class Counter {
+    private zeta: String = "z";
+    total: Int32 = 5;
+    alpha: Int32 = 6;
+    construct(extra: Int32) { this.total = this.total + extra; }
+    zed(): Int32 { return this.total; }
+    add(): Int32 { return this.total + this.alpha; }
+}
+share class Sizes { size: Int32 = 1; name: String = "n"; construct() { } }
+share class Reverse { name: String = "n"; size: Int32 = 1; construct() { } }
+share class Hidden {
+    private name: String = "secret";
+    size: Int32 = 1;
+    private counter: Counter = Counter(4);
+    label: String = "label";
+    construct() { }
+    private zero(): String { return this.name; }
+    private first(): Int32 { return this.counter.zed(); }
+    show(): String { return "{this.zero()} {this.size} {this.first()} {this.label}"; }
+    again(): Int32 { return this.counter.add(); }
+}
+share class Plain {
+    private counter: Counter = Counter(1);
+    size: Int32 = 7;
+    private words: List<String> = ["a", "b"];
+    name: String = "plain";
+    show(): String { return "{this.counter.add()} {this.size} {this.words.length} {this.name}"; }
+}
+share class Base {
+    private start: Int32 = 10;
+    private counter: Counter = Counter(2);
+    zone: String = "zone";
+    construct(start: Int32) { this.start = start; }
+    zeta(): String { return "base zeta {this.start}"; }
+    alpha(): String { return "base alpha {this.counter.zed()} {this.zone}"; }
+    final both(): String { return "{this.alpha()}, {this.zeta()}"; }
+}
+class Inside extends Base {
+    private extra: Int32 = 3;
+    construct() { super(20); }
+    #override
+    alpha(): String { return "inside alpha {this.extra}"; }
+}
+share fn inside(): Base { return Inside(); }
+share fn speak(base: Base): String { return "{base.alpha()} / {base.zeta()}"; }
+share fn grow(sizes: Sizes): Int32 { sizes.size = sizes.size + 1; return sizes.size; }
+share class Link {
+    private next: Link? = null;
+    value: Int32;
+    mut text: String = "";
+    construct(value: Int32, next: Link? = null) { this.value = value; this.next = next; }
+    sum(): Int32 { return this.value + (this.next?.sum() ?? 0); }
+}
+share enum Step { Zulu(depth: Int32), Alpha(text: String), Mike }
+share fn step_text(step: Step): String {
+    return match step { Step.Zulu(depth) => "zulu {depth}", Step.Alpha(text) => "alpha {text}", Step.Mike => "mike" };
+}
+share fn step(at: Int32): Step {
+    if at == 0 { return Step.Zulu(4); }
+    if at == 1 { return Step.Alpha("x"); }
+    return Step.Mike;
+}
+share contract Shape { zoom(): Int32; area(): Int32; name(): String; }
+share fn measure(shape: Shape): String { return "{shape.name()} {shape.area()} {shape.zoom()}"; }
+class Square implements Shape {
+    private side: Int32 = 3;
+    name(): String { return "square"; }
+    area(): Int32 { return this.side * this.side; }
+    zoom(): Int32 { return 2; }
+}
+share fn square(): Shape { return Square(); }
+"#;
+
+const SHAPES_USER: &str = r#"import { stdout } from std.io;
+import { Sizes, Reverse, Hidden, Plain, Base, Link, Step, Shape,
+    inside, speak, grow, step, step_text, measure, square } from acme.values;
+
+class Counter { text: String = "own"; }
+class Outside extends Base {
+    private more: Int32 = 8;
+    construct() { super(30); }
+    #override
+    zeta(): String { return "outside zeta {this.more}"; }
+}
+class Further extends Plain { last: Int32 = 9; }
+class Circle implements Shape {
+    name(): String { return "circle"; }
+    area(): Int32 { return 12; }
+    zoom(): Int32 { return 5; }
+}
+
+inmut sizes = Sizes();
+inmut reverse = Reverse();
+stdout.println("{sizes.size} {sizes.name} {reverse.size} {reverse.name}");
+sizes.size = 41;
+stdout.println("{grow(sizes)} {sizes.size} {sizes.name}");
+
+inmut hidden = Hidden();
+hidden.size = 2;
+hidden.label = "other";
+stdout.println("{hidden.show()} {hidden.again()} {hidden.size} {hidden.label}");
+
+inmut plain = Plain();
+stdout.println("{plain.show()} {plain.size} {plain.name}");
+inmut named = Plain(name: "given");
+stdout.println("{named.show()} {named.size} {named.name}");
+inmut further = Further();
+stdout.println("{further.show()} {further.last}");
+
+inmut base = Base(1);
+stdout.println("{speak(base)} {base.zone} {base.both()}");
+inmut outside = Outside();
+stdout.println("{speak(outside)} {outside.zone} {outside.both()}");
+inmut within = inside();
+stdout.println("{speak(within)} {within.alpha()} {within.zone}");
+
+inmut link = Link(1, Link(2, Link(3)));
+link.text = "text";
+stdout.println("{link.sum()} {link.value} {link.text}");
+
+stdout.println("{step_text(step(0))} {step_text(step(1))} {step_text(step(2))}");
+stdout.println("{step_text(Step.Zulu(9))} {step_text(Step.Alpha("y"))} {step_text(Step.Mike)}");
+stdout.println("{measure(square())} {measure(Circle())} {square().area()} {Circle().zoom()}");
+stdout.println(Counter().text);
+"#;
+
+const SHAPES_EXPECTED: &str = "1 n 1 n
+42 42 n
+secret 2 9 other 15 2 other
+12 7 2 plain 7 plain
+12 7 2 given 7 given
+12 7 2 plain 9
+base alpha 7 zone / base zeta 1 zone base alpha 7 zone, base zeta 1
+base alpha 7 zone / outside zeta 8 zone base alpha 7 zone, outside zeta 8
+inside alpha 3 / base zeta 20 inside alpha 3 zone
+6 1 text
+zulu 4 alpha x mike
+zulu 9 alpha y mike
+square 9 2 circle 12 5 9 5
+own
+";
+
+#[test]
+fn a_class_is_the_same_in_a_package_and_in_a_program() {
+    assert_eq!(
+        run_with_package("shapes", SHAPES, SHAPES_USER),
+        [SHAPES_EXPECTED, SHAPES_EXPECTED]
+    );
+}
+
+/// A package with what another one and a program extend and fill.
+const FAMILY: &str = r#"package acme.family;
+class Note { zip: String = "zip"; deep: Int32 = 4; construct() { } }
+share class Box<T> {
+    private stored: List<T> = [];
+    private note: Note = Note();
+    size: Int32 = 0;
+    private last: T? = null;
+    construct() { }
+    put(value: T): Void { this.stored.add(value); this.keep(value); this.size = this.size + 1; }
+    private keep(value: T): Void { this.last = value; }
+    latest(): T? { return this.last; }
+    info(): String { return "{this.stored.length} {this.size} {this.note.zip} {this.note.deep}"; }
+}
+share abstract class Animal {
+    abstract zname(): String;
+    abstract age(): Int32;
+}
+share class Dog implements Animal {
+    private years: Int32 = 3;
+    zname(): String { return "dog"; }
+    age(): Int32 { return this.years; }
+}
+share fn describe(animal: Animal): String { return "{animal.zname()} {animal.age()}"; }
+share class Base {
+    protected level: Int32 = 2;
+    private hidden: String = "h";
+    top: String = "top";
+    construct() { }
+    protected raise(by: Int32): Int32 { this.level = this.level + by; return this.level; }
+    show(): String { return "{this.hidden} {this.level} {this.top} {this.kind()}"; }
+    kind(): String { return "base"; }
+}
+share fn show(base: Base): String { return base.show(); }
+share class Outer {
+    private tag: String = "t";
+    class Inner { private zed: Int32 = 8; value: Int32 = 1; construct() { } total(): Int32 { return this.zed + this.value; } }
+    private part: Outer.Inner = Outer.Inner();
+    construct() { }
+    sum(): Int32 { return this.part.total(); }
+}
+"#;
+
+const MIDDLE: &str = r#"package acme.middle;
+import { Base, Box } from acme.family;
+class Note { text: String = "mid note"; }
+share class Middle extends Base {
+    private note: Note = Note();
+    width: Int32 = 6;
+    construct() { super(); this.raise(10); }
+    #override
+    kind(): String { return "middle {this.note.text} {this.width}"; }
+}
+share fn filled(): Box<String> { inmut box = Box<String>(); box.put("m"); return box; }
+"#;
+
+const FAMILY_USER: &str = r#"import { stdout } from std.io;
+import { JSON, JsonConversionError } from std.json;
+import { Box, Animal, Dog, describe, Base, show, Outer } from acme.family;
+import { Middle, filled } from acme.middle;
+class Note { a: Int32 = 1; }
+class Cat implements Animal { zname(): String { return "cat"; } age(): Int32 { return 5; } }
+class Last extends Middle {
+    private final_: Int32 = 1;
+    construct() { super(); this.raise(100); }
+    #override
+    kind(): String { return "last {this.level}"; }
+}
+inmut box = Box<Int32>(); box.put(3); box.put(9);
+stdout.println("{box.info()} {box.latest() ?? 0} {box.size}");
+inmut other = filled(); other.put("app"); stdout.println("{other.info()} {other.latest() ?? "-"}");
+stdout.println("{describe(Dog())} {describe(Cat())} {Dog().zname()}");
+stdout.println(show(Base())); stdout.println(show(Middle())); stdout.println(show(Last()));
+stdout.println("{Middle().width} {Last().top} {Note().a}");
+inmut outer = Outer(); stdout.println("{outer.sum()}");
+try { stdout.println(JSON.stringify(Base())); } catch JsonConversionError(error) { stdout.println("json failed"); }
+"#;
+
+const FAMILY_EXPECTED: &str = "2 2 zip 4 9 2
+2 2 zip 4 app
+dog 3 cat 5 dog
+h 2 top base
+h 12 top middle mid note 6
+h 112 top last 112
+6 top 1
+9
+{\"top\":\"top\"}
+";
+
+#[test]
+fn packages_share_and_extend_the_classes_of_others() {
+    let libraries = [("family", FAMILY), ("middle", MIDDLE)];
+    assert_eq!(
+        run_with_packages("family", &libraries, FAMILY_USER),
+        [FAMILY_EXPECTED, FAMILY_EXPECTED]
+    );
 }
