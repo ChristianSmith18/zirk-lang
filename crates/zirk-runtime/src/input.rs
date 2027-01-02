@@ -269,7 +269,7 @@ enum Read {
 fn select_input() -> Option<bool> {
     let mut timeout = libc::timeval {
         tv_sec: 0,
-        tv_usec: POLL.as_micros() as libc::suseconds_t,
+        tv_usec: POLL.as_micros() as _,
     };
     // SAFETY: zero is a valid empty set, and descriptor 0 is within its range.
     let ready = unsafe {
