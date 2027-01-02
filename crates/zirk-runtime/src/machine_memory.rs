@@ -18,6 +18,7 @@ impl Aside {
         const STEP: usize = 16 * 1024 * 1024;
         if before / STEP != (before + bytes) / STEP {
             crate::collector::make_room();
+            give_back();
         }
         Self(bytes)
     }
@@ -26,6 +27,43 @@ impl Aside {
 impl Drop for Aside {
     fn drop(&mut self) {
         SET_ASIDE.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// Returns to the system what the allocator holds free, when it was not asked
+/// a moment ago.
+///
+/// mimalloc does it by itself after a delay, until two threads race: one
+/// schedules a return just as another clears the time of the next one. From
+/// then on nothing is due, and all that is freed stays with the program. Asking
+/// by force finds it and sets the schedule right.
+pub(crate) fn give_back() {
+    #[cfg(target_env = "musl")]
+    {
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        const MILLISECONDS_BETWEEN: u64 = 20;
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let next = NEXT.load(Ordering::Relaxed);
+        let asks = now >= next
+            && NEXT
+                .compare_exchange(
+                    next,
+                    now + MILLISECONDS_BETWEEN,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok();
+        if asks {
+            // SAFETY: the allocator of this program has the function, which any
+            // thread may call when it is not inside the allocator.
+            unsafe { mi_collect(true) };
+        }
     }
 }
 
