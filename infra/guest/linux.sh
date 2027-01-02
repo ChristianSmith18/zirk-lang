@@ -17,6 +17,8 @@ ZIRK_BUCKET="$(meta instance/attributes/zirk-bucket)"
 RUN="$(meta instance/attributes/zirk-run)"
 ZIRK_PREFIX="results/$RUN/$ZIRK_SYSTEM"
 ZIRK_FILTER="$(meta instance/attributes/zirk-filter)"
+PROGRAM="$(meta instance/attributes/zirk-kit)"
+ONLY="$(meta instance/attributes/zirk-only)"
 LLVM_SYS_201_PREFIX=/usr/lib/llvm-$LLVM
 MINUTES="$(meta instance/attributes/zirk-minutes)"
 export ZIRK_WORK ZIRK_SYSTEM ZIRK_BUCKET ZIRK_PREFIX ZIRK_FILTER LLVM_SYS_201_PREFIX
@@ -66,46 +68,54 @@ esac
 
 export DEBIAN_FRONTEND=noninteractive
 systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true
-curl -sSfL --retry 5 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
-echo "$LLVM_KEY_SHA  /etc/apt/keyrings/llvm.asc" | sha256sum --check --strict
-# shellcheck source=/dev/null
-codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
-echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$LLVM main" \
-    >/etc/apt/sources.list.d/llvm.list
 apt=(apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=4 -y)
-"${apt[@]}" update
-"${apt[@]}" install build-essential pkg-config git unzip zlib1g-dev libzstd-dev libxml2-dev libffi-dev \
-    clang-$LLVM clangd-$LLVM lldb-$LLVM lld-$LLVM llvm-$LLVM-dev libpolly-$LLVM-dev
+if [[ "$ONLY" == kit ]]; then
+    [[ -n "$KIT" ]]
+    "${apt[@]}" update
+    set +e
+    outcome=complete
+else
+    curl -sSfL --retry 5 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+    echo "$LLVM_KEY_SHA  /etc/apt/keyrings/llvm.asc" | sha256sum --check --strict
+    # shellcheck source=/dev/null
+    codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+    echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$LLVM main" \
+        >/etc/apt/sources.list.d/llvm.list
+    "${apt[@]}" update
+    "${apt[@]}" install build-essential pkg-config git unzip zlib1g-dev libzstd-dev libxml2-dev libffi-dev \
+        clang-$LLVM clangd-$LLVM lldb-$LLVM lld-$LLVM llvm-$LLVM-dev libpolly-$LLVM-dev
 
-# An ordinary user: root skips the permission checks that the tests exercise.
-useradd --create-home --shell /bin/bash zirk
-chown -R zirk:zirk "$ZIRK_WORK"
-set +e
+    # An ordinary user: root skips the permission checks that the tests exercise.
+    useradd --create-home --shell /bin/bash zirk
+    chown -R zirk:zirk "$ZIRK_WORK"
+    set +e
 
-# Stop ten minutes before Google Cloud deletes the machine, so partial results get out.
-left=$((MINUTES * 60 - 600 - $(cut -d. -f1 /proc/uptime)))
-timeout --kill-after=30 "$left" runuser -u zirk -- env HOME=/home/zirk USER=zirk LOGNAME=zirk bash "$ZIRK_WORK/suite.sh"
-case $? in
-0) outcome=complete ;;
-124 | 137) outcome="timeout" ;;
-*) outcome=suite-failed ;;
-esac
+    # Stop ten minutes before Google Cloud deletes the machine, so partial results get out.
+    left=$((MINUTES * 60 - 600 - $(cut -d. -f1 /proc/uptime)))
+    timeout --kill-after=30 "$left" runuser -u zirk -- env HOME=/home/zirk USER=zirk LOGNAME=zirk bash "$ZIRK_WORK/suite.sh"
+    case $? in
+    0) outcome=complete ;;
+    124 | 137) outcome="timeout" ;;
+    *) outcome=suite-failed ;;
+    esac
+fi
 
 # After the suite, so that nothing else uses the processors.
-waits() {
-    "${apt[@]}" install docker.io && tar xzf "$KIT/kit.tar.gz" -C "$KIT" && bash "$KIT/waits.sh"
+measure() {
+    "${apt[@]}" install docker.io && tar xzf "$KIT/kit.tar.gz" -C "$KIT" && bash "$KIT/$PROGRAM"
 }
 if [[ -n "$KIT" ]]; then
-    echo waits >>"$ZIRK_WORK/out/planned.txt"
+    step="${PROGRAM%.sh}"
+    mkdir -p "$ZIRK_WORK/out/logs" "$ZIRK_WORK/out/$step"
+    echo "$step" >>"$ZIRK_WORK/out/planned.txt"
     left=$((MINUTES * 60 - 600 - $(cut -d. -f1 /proc/uptime)))
     if [[ "$left" -gt 0 ]]; then
         started=$SECONDS result=pass
-        export -f waits
-        export KIT
-        timeout --kill-after=30 "$left" bash -c "$(declare -p apt); set -o pipefail; waits" \
-            >"$ZIRK_WORK/out/logs/waits.log" 2>&1 </dev/null || result=fail
-        printf 'waits\t%s\t%s\n' "$result" "$((SECONDS - started))" >>"$ZIRK_WORK/out/summary.tsv"
-        mkdir -p "$ZIRK_WORK/out/waits"
-        cp "$KIT"/out/* "$ZIRK_WORK/out/waits/"
+        export -f measure
+        export KIT PROGRAM
+        timeout --kill-after=30 "$left" bash -c "$(declare -p apt); set -o pipefail; measure" \
+            >"$ZIRK_WORK/out/logs/$step.log" 2>&1 </dev/null || result=fail
+        printf '%s\t%s\t%s\n' "$step" "$result" "$((SECONDS - started))" >>"$ZIRK_WORK/out/summary.tsv"
+        cp "$KIT"/out/* "$ZIRK_WORK/out/$step/"
     fi
 fi

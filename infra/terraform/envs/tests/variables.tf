@@ -40,6 +40,23 @@ variable "test_filter" {
   default     = ""
 }
 
+variable "kit_program" {
+  description = "The program of the measurement kit to run, when the machine finds a kit."
+  type        = string
+  default     = "waits.sh"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]*\\.sh$", var.kit_program))
+    error_message = "kit_program must be a plain name that ends in .sh."
+  }
+}
+
+variable "kit_only" {
+  description = "Runs only the kit, without the tests of Zirk."
+  type        = bool
+  default     = false
+}
+
 variable "disk_size_gb" {
   type    = number
   default = 100
