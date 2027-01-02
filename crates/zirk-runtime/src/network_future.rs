@@ -1439,10 +1439,10 @@ mod tests {
             }
             cancel_current(waiting);
             yield_now();
-            for _ in 0..10_000 {
-                if dropped.load(Ordering::Acquire) {
-                    break;
-                }
+            // This thread stays away from the reactor, so the native one has to
+            // take its place first.
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !dropped.load(Ordering::Acquire) && std::time::Instant::now() < limit {
                 std::thread::yield_now();
             }
             assert!(dropped.load(Ordering::Acquire));
