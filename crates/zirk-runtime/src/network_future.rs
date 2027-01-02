@@ -613,7 +613,8 @@ fn reactor_in(sharing: usize) -> usize {
 
 /// How many of the reactors besides the first answer. On macOS one answers a
 /// few connections faster than two, with two thirds of the processor time. On
-/// Linux three answered four connections almost twice as fast as one.
+/// Linux, with four processors, three answered four connections a quarter
+/// faster than one or two.
 fn answering(others: usize, connections: usize, little: bool) -> usize {
     others.min(
         if cfg!(target_os = "macos") && connections <= ConnectionPlace::FEW {
