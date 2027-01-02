@@ -46,11 +46,12 @@ const LEAST_STREAMS: usize = 256;
 const FOR_THE_PROGRAM: usize = 512;
 
 /// Requests that the HTTP/2 connections may hand over at the same time: as many
-/// as handlers, while there are tasks for them and for every connection.
-fn streams(limits: &Limits) -> usize {
+/// as handlers, while there are tasks for them and for every connection, and
+/// `memory` for what each one holds.
+fn streams(max_connections: usize, max_handlers: usize, memory: Option<usize>) -> usize {
     let free = crate::task::MAX_ACTIVE_TASKS - FOR_THE_PROGRAM;
-    let for_streams = free.saturating_sub(2 * limits.max_connections) / 2;
-    limits.max_handlers.min(for_streams).max(LEAST_STREAMS)
+    let for_streams = free.saturating_sub(2 * max_connections) / 2;
+    that_fit(max_handlers.min(for_streams).max(LEAST_STREAMS), memory)
 }
 
 /// The tasks of every connection fit, whatever the server asks for.
@@ -325,8 +326,11 @@ where
 {
     allow_open_files();
     hold_little_memory();
+    let memory = crate::machine_memory::bytes();
+    // From what was asked for, because fewer connections leave tasks for more.
+    let streams = streams(limits.max_connections, limits.max_handlers, memory);
     let limits = &Limits {
-        max_connections: that_fit(limits.max_connections, crate::machine_memory::bytes()),
+        max_connections: that_fit(limits.max_connections, memory),
         server: limits.server.sharing(limits.max_handlers),
         ..*limits
     };
@@ -345,7 +349,7 @@ where
     let reuse = limits.reuse.then(|| Reuse {
         budget: Arc::clone(&budget),
         phase: phase_updates,
-        streams: Arc::new(Semaphore::new(streams(limits))),
+        streams: Arc::new(Semaphore::new(streams)),
         bodies: crate::http_body_memory::BodyMemory::new(&limits.server),
         here: limits.shared.then(|| {
             crate::http_here::Here::new(
@@ -665,6 +669,10 @@ mod tests {
         assert_eq!(that_fit(8_000, Some(256 * mib)), 4_096);
         assert_eq!(that_fit(100, Some(256 * mib)), 100);
         assert_eq!(that_fit(8_000, Some(1)), 1);
+        // Nor does it take more HTTP/2 requests because of that.
+        let streams = [64, 256, 512, 4096].map(|memory| streams(8_000, 8_000, Some(memory * mib)));
+        assert!(streams.is_sorted(), "{streams:?}");
+        assert_eq!(streams[0], 1_024);
     }
 
     #[test]
