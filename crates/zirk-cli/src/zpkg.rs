@@ -2299,12 +2299,13 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
     }
     let ir_header: serde_json::Value = serde_json::from_slice(get("portable.ir.json")?)
         .map_err(|error| ProjectError(format!("invalid `.zpkg` portable IR: {error}")))?;
-    if ir_header
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
+    if (ir_header.get("schema_version")).and_then(serde_json::Value::as_u64)
         != Some(u64::from(zirk_package_core::PORTABLE_IR_SCHEMA_VERSION))
-        || ir_header.get("package").and_then(serde_json::Value::as_str)
-            != Some(artifact.index.package.as_str())
+    {
+        return Err(ProjectError(zirk_package_core::ANOTHER_VERSION.into()));
+    }
+    if ir_header.get("package").and_then(serde_json::Value::as_str)
+        != Some(artifact.index.package.as_str())
         || ir_header.get("version").and_then(serde_json::Value::as_str)
             != Some(artifact.index.version.as_str())
         || !ir_header
@@ -2312,7 +2313,7 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
             .is_some_and(serde_json::Value::is_object)
     {
         return Err(ProjectError(
-            "`.zpkg` portable IR identity or schema is unsupported; build the package again with this version of Zirk".into(),
+            "`.zpkg` portable IR identity is not the one of the artifact".into(),
         ));
     }
     let generic_sources_value = ir_header

@@ -1309,7 +1309,8 @@ fn a_package_of_an_earlier_format_says_what_to_do() {
     let error = String::from_utf8_lossy(&installed.stderr);
     assert!(!installed.status.success());
     assert!(
-        error.contains("build the package again with this version of Zirk"),
+        error.contains("this package was made with another version of Zirk")
+            && error.contains("build the package again with this version of Zirk"),
         "{error}"
     );
     let _ = std::fs::remove_dir_all(root);

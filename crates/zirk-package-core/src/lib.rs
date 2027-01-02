@@ -17,6 +17,8 @@ const FORMAT_VERSION: u16 = 1;
 /// The version of `portable.ir.json`. It rises when an earlier compiler could
 /// not read the instructions, or would read them with another meaning.
 pub const PORTABLE_IR_SCHEMA_VERSION: u16 = 4;
+/// What someone who uses a package of another format has to do.
+pub const ANOTHER_VERSION: &str = "this package was made with another version of Zirk, and this one cannot read it; build the package again with this version of Zirk";
 const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 const SIGNING_DOMAIN: &[u8] = b"ZIRK-ZPKG-SIGNATURE\0v1\0";
@@ -180,10 +182,13 @@ pub fn verify_signed_package(
     }
     if ir.get("schema_version").and_then(serde_json::Value::as_u64)
         != Some(u64::from(PORTABLE_IR_SCHEMA_VERSION))
-        || ir.get("package").and_then(serde_json::Value::as_str) != Some(input.package)
+    {
+        return Err(ANOTHER_VERSION.into());
+    }
+    if ir.get("package").and_then(serde_json::Value::as_str) != Some(input.package)
         || ir.get("version").and_then(serde_json::Value::as_str) != Some(input.version)
     {
-        return Err("`.zpkg` portable IR identity or schema is unsupported; build the package again with this version of Zirk".into());
+        return Err("`.zpkg` portable IR identity is not the one of the artifact".into());
     }
     if provenance
         .get("schema_version")
