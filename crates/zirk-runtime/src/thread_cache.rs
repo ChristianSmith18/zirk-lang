@@ -238,6 +238,10 @@ unsafe impl GlobalAlloc for ThreadCache {
             return unsafe { System.realloc(piece, layout, size) };
         }
         if old == new {
+            if size < layout.size() {
+                // Whoever frees it only knows, and erases, the new size.
+                unsafe { piece.add(size).write_bytes(0, layout.size() - size) };
+            }
             return piece;
         }
         let other = unsafe { self.alloc(wanted) };
@@ -324,6 +328,19 @@ mod tests {
                 assert!((8..size).all(|at| again.add(at).read() == 0));
                 ThreadCache.dealloc(again, layout);
             }
+        }
+        // Also what it held before it was made smaller, in the same class.
+        let layout = Layout::from_size_align(2000, 8).unwrap();
+        unsafe {
+            let piece = ThreadCache.alloc(layout);
+            piece.write_bytes(b's', 2000);
+            let smaller = ThreadCache.realloc(piece, layout, 1100);
+            assert_eq!(smaller, piece);
+            ThreadCache.dealloc(smaller, Layout::from_size_align(1100, 8).unwrap());
+            let again = ThreadCache.alloc(layout);
+            assert_eq!(again, piece);
+            assert!((8..2000).all(|at| again.add(at).read() == 0));
+            ThreadCache.dealloc(again, layout);
         }
     }
 }
