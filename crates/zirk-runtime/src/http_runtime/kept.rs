@@ -71,6 +71,28 @@ pub(crate) struct Connection {
 #[derive(Clone)]
 pub(crate) struct Line(mpsc::UnboundedSender<Work>);
 
+impl Line {
+    /// Resolves once nobody gets requests answered any more.
+    ///
+    /// Every connection waits for it all its life, behind a single lock that
+    /// they share, so each one takes it once and not every time it has work.
+    async fn closed(&self) {
+        let mut closed = std::pin::pin!(self.0.closed());
+        let mut told: Option<std::task::Waker> = None;
+        std::future::poll_fn(|context| {
+            if self.0.is_closed() {
+                return Poll::Ready(());
+            }
+            if (told.as_ref()).is_some_and(|told| told.will_wake(context.waker())) {
+                return Poll::Pending;
+            }
+            told = Some(context.waker().clone());
+            closed.as_mut().poll(context)
+        })
+        .await;
+    }
+}
+
 /// The other end of a [`Line`].
 pub(crate) struct Answers(mpsc::UnboundedReceiver<Work>);
 
@@ -151,7 +173,7 @@ impl Connection {
             let ended = tokio::select! {
                 biased;
                 ended = serving => ended,
-                () = self.line.0.closed() => return,
+                () = self.line.closed() => return,
             };
             drop(claim);
             if let Ok(Some(stream)) = ended {

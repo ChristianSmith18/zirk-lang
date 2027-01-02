@@ -273,6 +273,18 @@ fn allow_open_files() {
     }
 }
 
+/// Linux may back any large region with pages of 2 MB, which fill at the first
+/// touch. A server with many connections touches a little of everything, so a
+/// third of its memory would hold nothing.
+fn use_small_pages() {
+    // SAFETY: the call takes numbers alone. If the system refuses, the server
+    // goes on as it was.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
 /// Admits and serves connections until the admission bound, a shutdown request
 /// or a listener that can no longer accept, then waits for the admitted ones.
 /// Returns how many requests were admitted; a connection that fails still
@@ -287,6 +299,7 @@ where
     H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
 {
     allow_open_files();
+    use_small_pages();
     let limits = &Limits {
         server: limits.server.sharing(limits.max_handlers),
         ..*limits
