@@ -26,3 +26,5 @@ pub const PACKAGE_RESOLUTION: Code = Code::new("E0511");
 pub const IMPORT_OUTSIDE_ROOT: Code = Code::new("E0512");
 /// A tagged union payload exceeds the initial bounded inline layout.
 pub const UNION_PAYLOAD_TOO_LARGE: Code = Code::new("E0513");
+/// A C library of `native` cannot be built, or holds what is not allowed.
+pub const C_LIBRARY: Code = Code::new("E0545");

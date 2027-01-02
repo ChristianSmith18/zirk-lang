@@ -97,6 +97,15 @@ impl Input {
         self.digest.as_deref()
     }
 
+    /// A file whose content was read already.
+    pub(crate) fn of(path: &Path, content: &[u8]) -> Option<Self> {
+        Some(Self {
+            path: path.to_path_buf(),
+            canonical: path.canonicalize().ok()?,
+            digest: Some(digest(content)),
+        })
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         Self::read_with_content(path).map(|(input, _)| input)
     }
@@ -195,15 +204,18 @@ impl Packages {
         })
     }
 
-    /// The files of each package that a build reads besides its sources.
-    fn files(&self) -> Option<Vec<Input>> {
+    /// The files that a build reads besides the sources: those of each package,
+    /// and the C of the project of `manifest`.
+    fn files(&self, manifest: &Path) -> Option<Vec<Input>> {
         let mut inputs = Vec::new();
+        read_c(manifest.parent()?, &mut inputs)?;
         for entry in self.entries.values() {
             let root = entry
                 .ancestors()
                 .skip(1)
                 .find(|directory| directory.join(".zkinit").is_file())?;
             inputs.push(Input::read(&root.join(".zkinit"))?);
+            read_c(root, &mut inputs)?;
             for sidecar in crate::driver::COMPILED_PACKAGE_METADATA {
                 inputs.push(Input::read(&root.join("build").join(sidecar))?);
             }
@@ -241,10 +253,19 @@ impl Surroundings {
         let packages = Packages::resolve(&manifest)?;
         Some(Self {
             manifest_files,
-            package_files: packages.files()?,
+            package_files: packages.files(&manifest)?,
             packages: Some(packages),
         })
     }
+}
+
+/// Every file of the C libraries in `root`, also one that was not there before.
+fn read_c(root: &Path, inputs: &mut Vec<Input>) -> Option<()> {
+    let manifest = project::read_manifest(&root.join(".zkinit")).ok()?;
+    for (name, content) in crate::c_sources::read(root, &manifest).ok()? {
+        inputs.push(Input::of(&root.join(name), &content)?);
+    }
+    Some(())
 }
 
 fn read_tree(directory: &Path, inputs: &mut Vec<Input>) -> Option<()> {
@@ -350,9 +371,9 @@ impl Launch {
             Some(manifest) => Some(Packages::resolve(manifest)?),
             None => None,
         };
-        let package_files = match &packages {
-            Some(packages) => packages.files()?,
-            None => Vec::new(),
+        let package_files = match (&packages, &self.conditions.manifest) {
+            (Some(packages), Some(manifest)) => packages.files(manifest)?,
+            _ => Vec::new(),
         };
         if packages != record.packages || package_files != record.package_files {
             return None;
@@ -380,7 +401,7 @@ impl Launch {
         let (packages, package_files) = match &self.conditions.manifest {
             Some(manifest) => {
                 let packages = Packages::resolve(manifest)?;
-                let files = packages.files()?;
+                let files = packages.files(manifest)?;
                 (Some(packages), files)
             }
             None => (None, Vec::new()),

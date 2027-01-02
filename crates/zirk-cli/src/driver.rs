@@ -67,6 +67,7 @@ struct KeptCode {
     /// By the name of the module.
     modules: std::collections::HashMap<String, zirk_codegen_llvm::Parts>,
     digests: std::collections::HashMap<PathBuf, String>,
+    c_libraries: crate::c_library::Kept,
 }
 
 impl KeptCode {
@@ -357,6 +358,54 @@ fn finish(
         checked.share_independent_servers();
     }
 
+    let c_error = |cause: String| {
+        Diagnostic::error(codes::C_LIBRARY, "could not use a C library of the program")
+            .with_cause(cause)
+    };
+    let c_sources = match c_sources(module_roots, project.as_ref()) {
+        Ok(sources) => sources,
+        Err(cause) => {
+            sink.emit(c_error(cause));
+            return Compilation::failed(sink);
+        }
+    };
+    for part in &c_sources {
+        for (name, content) in &part.files {
+            let path = part.root.join(name);
+            inputs.retain(|input| input.path() != path);
+            inputs.extend(crate::reuse::Input::of(&path, content));
+        }
+    }
+    let c_libraries = if c_sources.is_empty() {
+        Ok(Vec::new())
+    } else if matches!(product, Product::For(_)) {
+        Err("a program with C libraries can only be built for this system yet".to_owned())
+    } else {
+        let root = (project.as_ref()).map_or_else(|| Path::new("."), |project| &project.root);
+        let parts: Vec<_> = (c_sources.iter())
+            .map(|part| crate::c_library::Libraries {
+                requester: &part.requester,
+                manifest: &part.manifest,
+                files: &part.files,
+            })
+            .collect();
+        crate::c_library::build(&parts, root, &mut code.c_libraries)
+    };
+    let bound = c_libraries.and_then(|libraries| {
+        let functions = crate::c_library::bind(&libraries, &checked.extern_packages)?;
+        Ok((libraries, functions))
+    });
+    let c_libraries = match bound {
+        Ok((libraries, functions)) => {
+            checked.native_library = functions;
+            libraries
+        }
+        Err(cause) => {
+            sink.emit(c_error(cause));
+            return Compilation::failed(sink);
+        }
+    };
+
     let mut portable_packages = match load_portable_package_links(module_roots) {
         Ok(packages) => packages,
         Err(error) => {
@@ -376,6 +425,10 @@ fn finish(
     } else {
         zirk_ir::lower_with_packages(program, checked)
     };
+    let linked_names = (checked.native_library.iter())
+        .map(|(name, function)| (name.clone(), function.symbol.clone()))
+        .collect();
+    ir.name_library_functions(&linked_names);
     if !portable_packages.is_empty() {
         ir.origins = crate::program_types::origins(&ir, checked, sources, None);
     }
@@ -393,7 +446,7 @@ fn finish(
     // A program that changes while it runs is never approved as a file, and its
     // start must not change with its code.
     let hashed = (product != Product::Objects).then_some((inputs.as_slice(), &*sources));
-    let list = declared_permissions(module_roots, project.as_ref(), hashed);
+    let list = declared_permissions(module_roots, project.as_ref(), hashed, &c_sources);
     let encoded = list.and_then(|list| {
         let encoded = list.as_ref().map(crate::program_approvals::embedded);
         Ok((list, encoded.transpose()?))
@@ -646,6 +699,30 @@ fn finish(
         link_objects.push(package_object);
     }
 
+    for (number, library) in c_libraries.iter().enumerate() {
+        for (index, content) in library.objects.iter().enumerate() {
+            // By number, since two names joined could be those of another. No
+            // project has a `+` in its name.
+            let path = output_dir.join(format!("c+{number}-{index}{}", object_extension()));
+            if let Err(error) = std::fs::write(&path, content) {
+                sink.emit(
+                    Diagnostic::error(
+                        codes::OUTPUT_UNAVAILABLE,
+                        format!("could not write `{}`", path.display()),
+                    )
+                    .with_cause(error.to_string()),
+                );
+                return Compilation::failed(sink);
+            }
+            loaded_objects.push(Object {
+                digest: crate::reuse::digest(content),
+                shared: false,
+                path: path.clone(),
+            });
+            link_objects.push(path);
+        }
+    }
+
     if product == Product::Objects {
         return Compilation {
             executable: None,
@@ -700,15 +777,78 @@ fn finish(
     }
 }
 
+/// The application or a package that has C libraries, with their files.
+struct CSources {
+    requester: String,
+    root: PathBuf,
+    manifest: crate::project::ProjectManifest,
+    files: crate::c_sources::Files,
+}
+
+/// Reads the C of the application and of its packages. The C of a package is
+/// what its hash in `zirk.lock` was compared with.
+fn c_sources(
+    roots: &crate::modules::ModuleRoots,
+    project: Option<&crate::modules::ProjectContext>,
+) -> Result<Vec<CSources>, String> {
+    use crate::project::{discover, package_integrity_hash_with, read_manifest};
+    use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+    let mut found = Vec::new();
+    if let Some(project) = project.filter(|project| !project.manifest.native.is_empty()) {
+        found.push(CSources {
+            requester: APPLICATION_REQUESTER.to_owned(),
+            root: project.root.clone(),
+            manifest: project.manifest.clone(),
+            files: crate::c_sources::read(&project.root, &project.manifest)
+                .map_err(|error| error.to_string())?,
+        });
+    }
+    let packages: std::collections::BTreeMap<_, _> = roots.packages.iter().collect();
+    for (name, directory) in packages {
+        let Some(path) = discover(directory) else {
+            continue;
+        };
+        let manifest = read_manifest(&path).map_err(|error| error.to_string())?;
+        if manifest.name != *name || manifest.native.is_empty() {
+            continue;
+        }
+        if roots.precompiled.contains_key(name) {
+            return Err(format!(
+                "package `{name}` is precompiled and has C libraries, which is not available yet; depend on its sources instead"
+            ));
+        }
+        let root = path.parent().unwrap_or(directory);
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let verified = (roots.contents.get(name)).map_or("", |content| &content.content);
+        let files = crate::c_sources::read(&root, &manifest).map_err(|error| error.to_string())?;
+        let hash = package_integrity_hash_with(&root, &manifest, &files)
+            .map_err(|error| error.to_string())?;
+        if hash != verified {
+            return Err(format!(
+                "package `{name}` is not what `zirk.lock` says, or changed during the build"
+            ));
+        }
+        found.push(CSources {
+            requester: name.clone(),
+            root,
+            manifest,
+            files,
+        });
+    }
+    Ok(found)
+}
+
 /// What the application and then its packages write in `requires`, for the
 /// question of the start and for the approval of the program, or `None` when
 /// they write nothing. What the application names is also for its direct
-/// dependencies that declare the capability. `inputs` are the files of the
-/// build, when the program can be approved.
+/// dependencies that declare the capability. Each C library is named too.
+/// `inputs` are the files of the build, when the program can be approved.
 fn declared_permissions(
     roots: &crate::modules::ModuleRoots,
     project: Option<&crate::modules::ProjectContext>,
     inputs: Option<(&[crate::reuse::Input], &zirk_diagnostics::SourceMap)>,
+    c_sources: &[CSources],
 ) -> Result<Option<zirk_runtime_core::program_permissions::ProgramList>, String> {
     use crate::project::{discover, read_manifest};
     use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission};
@@ -743,6 +883,19 @@ fn declared_permissions(
                 })
         })
         .collect();
+    for part in c_sources {
+        declared.extend(
+            part.manifest
+                .native
+                .keys()
+                .map(|library| DeclaredPermission {
+                    requester: part.requester.clone(),
+                    capability: "native.call".to_owned(),
+                    resource: zirk_runtime_core::permission_grant::library_resource(library),
+                    shared: false,
+                }),
+        );
+    }
     if let Some(project) = project {
         let shared = shared_permissions(&project.manifest, &manifests[1..]);
         declared.extend(shared);
@@ -767,7 +920,9 @@ fn declared_permissions(
         let hash = match (inputs, project) {
             (None, _) => String::new(),
             (Some(inputs), Some(project)) if name == APPLICATION_REQUESTER => {
-                application_hash(project, roots, &manifests[1..], inputs)
+                let own = (c_sources.iter()).find(|part| part.requester == *name);
+                let c_files = own.map(|part| &part.files);
+                application_hash(project, roots, &manifests[1..], inputs, c_files)
             }
             _ => {
                 let hash = content.map_or_else(String::new, |content| content.content.clone());
@@ -802,6 +957,7 @@ fn application_hash(
     roots: &crate::modules::ModuleRoots,
     manifests: &[(String, crate::project::ProjectManifest)],
     (inputs, sources): (&[crate::reuse::Input], &zirk_diagnostics::SourceMap),
+    c_files: Option<&crate::c_sources::Files>,
 ) -> String {
     use crate::project::ProjectManifest;
 
@@ -839,7 +995,7 @@ fn application_hash(
     };
     // It is read apart from the sources, so it is not one of `inputs`.
     let manifest = crate::reuse::Input::read(&root.join(".zkinit"));
-    let files: std::collections::BTreeMap<String, &str> = inputs
+    let mut files: std::collections::BTreeMap<String, String> = inputs
         .iter()
         .chain(&manifest)
         .filter(|input| {
@@ -854,9 +1010,12 @@ fn application_hash(
             }
             // A file of elsewhere that the program uses is its code too.
             let name = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
-            Some((name.replace('\\', "/"), input.digest()?))
+            Some((name.replace('\\', "/"), input.digest()?.to_owned()))
         })
         .collect();
+    for (name, content) in c_files.into_iter().flatten() {
+        files.insert(name.clone(), crate::reuse::digest(content));
+    }
     let mut text = String::from("zirk-application-v1\0");
     for (name, digest) in files {
         text.push_str(&format!("{}:{name}{digest}\0", name.len()));

@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::display::escape_display;
 use crate::permission_grant::{
-    APPLICATION_REQUESTER, DeclaredPermission, hex, named_folder, private_origin, sign, signed_by,
+    APPLICATION_REQUESTER, DeclaredPermission, LIBRARY_WARNING, hex, named_folder, native_library,
+    private_origin, sign, signed_by,
 };
 
 const LIST_VERSION: u32 = 1;
@@ -253,6 +254,9 @@ pub fn resource_text(capability: &str, resource: &str) -> String {
             escape_display(origin)
         );
     }
+    if let Some(library) = native_library(capability, resource) {
+        return format!("C library \"{library}\"");
+    }
     match named_folder(capability, resource) {
         Some(folder) => format!("the folder {} and everything in it", escape_display(folder)),
         None => escape_display(resource).to_string(),
@@ -331,6 +335,9 @@ pub fn requests_text(
                 resource_text(&permission.capability, &permission.resource)
             ));
         }
+    }
+    if (requested.iter()).any(|item| native_library(&item.capability, &item.resource).is_some()) {
+        text.push_str(LIBRARY_WARNING);
     }
     let count = named.len() + own.len();
     (text, count)

@@ -1945,6 +1945,9 @@ pub struct CheckedProgram {
     /// by expression span, with the package whose consent it needs before it
     /// runs.
     pub native_consent_calls: HashMap<Span, String>,
+    /// The package that writes each call of a native function, by the span of
+    /// the call, whoever declared the function.
+    pub native_callers: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -2153,6 +2156,11 @@ pub struct CheckedProgram {
     /// Declared `extern "C" fn` signatures, keyed by name (roadmap Phase 4e,
     /// `ADR-015`).
     pub externs: HashMap<String, ExternSignature>,
+    /// The application or the package that declares each entry of `externs`.
+    pub extern_packages: BTreeMap<String, String>,
+    /// The entries of `externs` that a C library of the program defines. The
+    /// build fills it, since only the compiled library tells.
+    pub native_library: HashMap<String, NativeLibraryFunction>,
     /// The type checker result for every expression, keyed by its span.
     ///
     /// Lowering uses this to know the semantic type of literals and other
@@ -3264,6 +3272,16 @@ pub struct ServiceSpawnInfo {
     pub capacity_error: Type,
 }
 
+/// The function of a C library of `native` that an `extern "C" fn` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeLibraryFunction {
+    /// Its name in the program.
+    pub symbol: String,
+    /// The application or the package that has the library.
+    pub requester: String,
+    pub library: String,
+}
+
 /// A checked `extern "C" fn` declaration (roadmap Phase 4e, `ADR-015`).
 #[derive(Debug, Clone)]
 pub struct ExternSignature {
@@ -4267,6 +4285,8 @@ struct Checker<'a> {
     extern_files: HashMap<String, FileId>,
     /// See [`CheckedProgram::native_consent_calls`].
     native_consent_calls: HashMap<Span, String>,
+    /// See [`CheckedProgram::native_callers`].
+    native_callers: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -5413,6 +5433,7 @@ impl<'a> Checker<'a> {
             externs: HashMap::new(),
             extern_files: HashMap::new(),
             native_consent_calls: HashMap::new(),
+            native_callers: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             clone_answers: Vec::new(),
@@ -6687,8 +6708,17 @@ impl<'a> Checker<'a> {
             list_types: self.list_types,
             map_types: self.map_types,
             set_types: self.set_types,
+            extern_packages: (self.extern_files.iter())
+                .map(|(name, file)| {
+                    let identity = self.sources.file(*file).identity();
+                    let package = identity.map_or(APPLICATION_REQUESTER, |own| &own.package);
+                    (name.clone(), package.to_owned())
+                })
+                .collect(),
+            native_library: HashMap::new(),
             externs: self.externs,
             native_consent_calls: self.native_consent_calls,
+            native_callers: self.native_callers,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -17714,6 +17744,9 @@ impl<'a> Checker<'a> {
     /// function, so re-exporting it changes nothing, or else of the package
     /// that calls it.
     fn record_native_call(&mut self, function: &str, call: Span) {
+        if let Some(caller) = self.dependency_package(call.file) {
+            self.native_callers.insert(call, caller);
+        }
         let package = self
             .extern_files
             .get(function)

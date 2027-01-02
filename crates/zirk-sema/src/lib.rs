@@ -39,8 +39,8 @@ mod types;
 pub use checker::{
     CLOSE_ITERATOR, Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, DocumentField,
     DocumentFields, EffectSummary, GENERATED_APPLICATION_FILE, GenericCallInfo, HttpRoute,
-    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
-    ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
+    LambdaInfo, NativeExceptions, NativeLibraryFunction, OwnershipMarkers, OwnershipProperties,
+    ProjectGlobalCallInfo, ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
     ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, RouteObstacle,
     ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, admits_arity, check,
     check_declarations, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,

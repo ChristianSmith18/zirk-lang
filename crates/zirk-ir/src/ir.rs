@@ -12,6 +12,8 @@
 //! Promoting slots to registers is delegated to the backend. Our own SSA does
 //! not pay off until we have our own optimizations.
 
+use std::collections::HashMap;
+
 use zirk_diagnostics::Span;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 pub use zirk_sema::SyncKind;
@@ -975,6 +977,29 @@ pub struct PackageCollections {
 const NULLABLE_TAG: u32 = 0x100_0000;
 
 impl Module {
+    /// Gives the functions of C libraries the names that they are linked with.
+    pub fn name_library_functions(&mut self, names: &HashMap<String, String>) {
+        if names.is_empty() {
+            return;
+        }
+        for external in &mut self.externs {
+            if let Some(name) = names.get(&external.name) {
+                external.name.clone_from(name);
+            }
+        }
+        for function in &mut self.functions {
+            for block in &mut function.blocks {
+                for instruction in &mut block.instructions {
+                    if let InstKind::Call { callee, .. } = &mut instruction.kind
+                        && let Some(name) = names.get(callee)
+                    {
+                        callee.clone_from(name);
+                    }
+                }
+            }
+        }
+    }
+
     /// The tag that a type has in the program, by the one it has here.
     pub fn program_tag(&self, tag: u32) -> u32 {
         let (mark, plain) = (tag & NULLABLE_TAG, tag & !NULLABLE_TAG);
