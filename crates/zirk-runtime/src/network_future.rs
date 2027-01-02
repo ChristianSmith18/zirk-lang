@@ -1318,6 +1318,34 @@ mod tests {
     }
 
     #[test]
+    fn the_network_goes_on_while_many_tasks_are_ready() {
+        const TURNS: usize = 20_000;
+        let _gc_guard = crate::collector::test_support::test_guard();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let polled_at = Arc::new(AtomicUsize::new(usize::MAX));
+        let (turns_taken, polled) = (Arc::clone(&turns), Arc::clone(&polled_at));
+        let outcome = Executor::new().run_with_root(move || {
+            runtime();
+            let turns_seen = Arc::clone(&turns_taken);
+            let operation = beside::spawn(
+                async move {
+                    polled.store(turns_seen.load(Ordering::Acquire), Ordering::Release);
+                },
+                false,
+            );
+            // The executor always has something ready until the last turn.
+            for _ in 0..TURNS {
+                turns_taken.fetch_add(1, Ordering::AcqRel);
+                yield_now();
+            }
+            block_on_current(operation).unwrap().unwrap();
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        assert!(polled_at.load(Ordering::Acquire) < TURNS / 2);
+    }
+
+    #[test]
     fn an_operation_that_panics_or_is_dropped_ends_alone() {
         let outcome = Executor::new().run_with_root(|| {
             let place = ConnectionPlace::first();
