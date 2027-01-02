@@ -7,6 +7,14 @@ constructors, generated members, and documentation. Its deterministic API
 fingerprint covers declarations and public module shape while decorator
 provenance remains separate metadata. Erased applications are not runtime API.
 
+A program creates the objects of a package itself, so the entry describes each
+shared class completely, with its private members and the unshared types they
+lead to. Those are marked as private: a program cannot name them, and their
+values and bodies stay in the package. When a program is built, every class,
+enum, contract, and function it takes from a package is compared with the code
+of that package. A difference stops the build, and the package has to be built
+again. A package made with an earlier format also has to be built again.
+
 Source packages are loaded and expanded together by the compiler frontend, so
 a client that compiles package source can resolve generated public members.
 Local `.zpkg` creation, integrity verification, and locked artifact imports
@@ -25,7 +33,7 @@ resource responsibility, or adding a required permission can require a major
 version even if a native symbol happens to retain the same spelling.
 
 Generated public declarations carry decorator provenance and are compared like
-handwritten API. Private layout, optimizer choices, and mangled symbols are not
+handwritten API. Private members, optimizer choices, and mangled symbols are not
 public contracts. The `zirk prepare` audit command is not yet implemented.
 
 ---

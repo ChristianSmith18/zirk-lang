@@ -6,10 +6,11 @@ as a `.zpkg`, is built with `--release` and runs. It has to print what the
 program prints on its own. Every step that only packages have is exercised this
 way with everything the corpus uses.
 
-  ./scripts/check-corpus-packages.py ZIRK [--against OTHER_ZIRK] [--jobs N] [NAME...]
+  ./scripts/check-corpus-packages.py ZIRK [--against OTHER_ZIRK] [--shared] [--jobs N] [NAME...]
 
 ZIRK is a compiler with its runtime next to it. With `--against`, only what the
-other compiler does better counts as a failure.
+other compiler does better counts as a failure. With `--shared`, the library
+also shares every type it declares.
 """
 
 import argparse
@@ -34,16 +35,18 @@ STEPS = [
 ]
 
 
-def as_library(source):
+def as_library(source, shared):
     """The source with `main` as a public function, or None without a `main`."""
+    if shared:
+        source = re.sub(r"^(?=((final|abstract) )*(class|enum|contract|trait|type) )", "share ", source, flags=re.M)
     library, found = re.subn(r"^fn main\(\)", "share fn run_it()", source, flags=re.M)
     return re.sub(r"^main\(\);\s*$", "", library, flags=re.M) if found else None
 
 
-def outcome(compiler, program):
+def outcome(compiler, program, shared):
     """`ok`, `skipped`, or what went wrong."""
     expected = program.with_suffix(".out")
-    library = as_library(program.read_text())
+    library = as_library(program.read_text(), shared)
     if library is None or not expected.exists():
         return "skipped"
     with tempfile.TemporaryDirectory(prefix="zirk-corpus-package-") as folder:
@@ -79,16 +82,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("zirk", type=lambda path: str(Path(path).resolve()))
     parser.add_argument("--against", type=lambda path: str(Path(path).resolve()))
+    parser.add_argument("--shared", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("names", nargs="*")
     options = parser.parse_args()
 
     programs = [p for p in sorted(CORPUS.glob("*.zrk")) if not options.names or p.stem in options.names]
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        outcomes = list(pool.map(lambda program: outcome(options.zirk, program), programs))
+        outcomes = list(pool.map(lambda program: outcome(options.zirk, program, options.shared), programs))
         failed = [(p, text) for p, text in zip(programs, outcomes) if text not in ("ok", "skipped")]
         if options.against:
-            before = pool.map(lambda item: outcome(options.against, item[0]), failed)
+            before = pool.map(lambda item: outcome(options.against, item[0], options.shared), failed)
             failed = [item for item, other in zip(failed, before) if other == "ok"]
     for program, text in failed:
         print(f"{program.stem}: {text}")

@@ -34,6 +34,8 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
             gc_roots: Vec::new(),
         }],
         source_packages: Default::default(),
+        origins: Default::default(),
+        program_types: Default::default(),
         requester: None,
         project_globals: Vec::new(),
         strings: Vec::new(),
@@ -57,6 +59,7 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
         set_types: Vec::new(),
         externs: Vec::new(),
         too_many_instances: false,
+        linked_apart: false,
     }
 }
 
@@ -2986,6 +2989,8 @@ fn a_binary_operation_between_different_types_is_rejected() {
             gc_roots: Vec::new(),
         }],
         source_packages: Default::default(),
+        origins: Default::default(),
+        program_types: Default::default(),
         requester: None,
         project_globals: Vec::new(),
         strings: vec!["x".into()],
@@ -3009,6 +3014,7 @@ fn a_binary_operation_between_different_types_is_rejected() {
         set_types: Vec::new(),
         externs: Vec::new(),
         too_many_instances: false,
+        linked_apart: false,
     };
 
     let errors = errors_of(&module);

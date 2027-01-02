@@ -134,6 +134,9 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
     ) -> Self {
         let tables = Self::new(context, llvm, module, Some(share));
         tables.write_project_globals();
+        if share.shared.is_some() {
+            super::write_package_collections(context, llvm, module);
+        }
         tables
     }
 
@@ -145,6 +148,7 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
             self.string(ir::StringId(index as u32));
         }
         self.write_project_globals();
+        super::write_package_collections(self.context, self.llvm, self.module);
         for index in 0..self.descriptors.len() {
             self.descriptor(index as u32);
         }
@@ -333,13 +337,19 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
             word.const_int(layout.ancestors.len() as u64, false).into(),
         ];
         for &ancestor in &layout.ancestors {
-            fields.push(word.const_int(u64::from(ancestor), false).into());
+            fields.push(
+                word.const_int(u64::from(module.program_class(ancestor)), false)
+                    .into(),
+            );
         }
         let tables = layout.contracts.len() + layout.abstracts.len();
         fields.push(word.const_int(tables as u64, false).into());
         for table in &layout.contracts {
             let symbol = format!("zk.itable.{}.{}", layout.name, table.contract);
-            fields.push(word.const_int(u64::from(table.contract), false).into());
+            fields.push(
+                word.const_int(u64::from(module.program_contract(table.contract)), false)
+                    .into(),
+            );
             let mut dispatch = table.methods.clone();
             dispatch.extend(table.specializations.iter().cloned());
             fields.push(table_of(&dispatch, &symbol).into());
@@ -361,7 +371,10 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
                     .const_to_pointer(ptr)
             }));
             let symbol = format!("zk.abstract.{}.{}", layout.name, table.class);
-            fields.push(word.const_int(abstract_table_id(table.class), false).into());
+            fields.push(
+                word.const_int(abstract_table_id(module.program_class(table.class)), false)
+                    .into(),
+            );
             fields.push(table_of_entries(&entries, &symbol).into());
         }
 
@@ -462,7 +475,7 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
             } else if field.ty == ir::IrType::Dynamic {
                 zirk_runtime_core::display::DYNAMIC_FIELD_TAG
             } else {
-                field.ty.dynamic_tag().unwrap_or(0)
+                (field.ty.dynamic_tag()).map_or(0, |tag| module.program_tag(tag))
             };
             let unlisted = if field.unlisted {
                 zirk_runtime_core::display::UNLISTED_FIELD_BIT

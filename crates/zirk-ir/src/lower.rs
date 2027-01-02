@@ -21,7 +21,7 @@ mod instantiate;
 mod routes;
 mod temporal_library;
 mod unions;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
@@ -129,9 +129,9 @@ fn lower_reporting(
     program: &ast::Program,
     checked: &CheckedProgram,
     report: bool,
-    foreign_generators: bool,
+    linked_apart: bool,
 ) -> Module {
-    let mut module = lower_everything(program, checked, report, foreign_generators);
+    let mut module = lower_everything(program, checked, report, linked_apart);
     module.lifted_places.clear();
     module
 }
@@ -147,7 +147,7 @@ fn lower_everything(
     program: &ast::Program,
     checked: &CheckedProgram,
     report: bool,
-    foreign_generators: bool,
+    linked_apart: bool,
 ) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
@@ -655,6 +655,7 @@ fn lower_everything(
         .collect();
 
     let mut module = Module {
+        linked_apart,
         objects,
         source_packages: checked.source_packages.clone(),
         contracts: checked
@@ -2961,7 +2962,7 @@ fn lower_everything(
         gc_roots: Vec::new(),
     });
 
-    module.generators.present = foreign_generators || generators::has_generators(program);
+    module.generators.present = linked_apart || generators::has_generators(program);
     if module
         .objects
         .iter()
@@ -3869,6 +3870,22 @@ fn lower_class_body_with_substitution<'a>(
         module.functions.extend(lifted);
     }
 
+    if module.linked_apart
+        && id < instance_base
+        && (class_info.fields.iter()).any(|field| gives_first_value(checked, field) == Some(id))
+    {
+        let lowering = FunctionLowering::new(
+            module,
+            checked,
+            declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let (lowered, lifted) = lowering.run_first_values(class, id);
+        module.functions.push(lowered);
+        module.functions.extend(lifted);
+    }
+
     for (index, constructor) in class.constructors.iter().enumerate() {
         let lowering = FunctionLowering::new(
             module,
@@ -3904,6 +3921,15 @@ fn lower_class_body_with_substitution<'a>(
         module.functions.push(lowered);
         module.functions.extend(lifted);
     }
+}
+
+/// The class whose function gives `field` its first value, when modules are
+/// compiled apart. An instance of a generic class is compiled where it is used.
+fn gives_first_value(checked: &CheckedProgram, field: &zirk_sema::FieldInfo) -> Option<u32> {
+    let is_generic = (checked.classes.get(field.owner as usize))
+        .is_none_or(|owner| !owner.type_params.is_empty());
+    let is_written = field.default.as_ref().is_some_and(|it| !is_literal(it));
+    (is_written && !is_generic && !field.is_static).then_some(field.owner)
 }
 
 /// The AST declaration a checked class id names.
@@ -5875,6 +5901,31 @@ fn specialize_enum(
 /// appear in a Zirk identifier, so a user function can never take the name.
 pub fn constructor_symbol(class: &str, index: usize) -> String {
     format!("{class}$construct${index}")
+}
+
+/// The name of the function that gives an object the first values that the
+/// fields of `class` declare, when they are not literals.
+pub fn first_values_symbol(class: &str) -> String {
+    format!("{class}$construct$values")
+}
+
+/// A value that means the same wherever it is written. The interface of a
+/// package writes these, and no other, as they are.
+fn is_literal(value: &ast::Expr) -> bool {
+    match value {
+        ast::Expr::Int(_)
+        | ast::Expr::Float(_)
+        | ast::Expr::Duration(_)
+        | ast::Expr::Bool(_)
+        | ast::Expr::Null(_)
+        | ast::Expr::Str(_)
+        | ast::Expr::Char(_) => true,
+        ast::Expr::Unary(unary) => {
+            matches!(unary.op, ast::UnaryOp::Neg)
+                && matches!(&*unary.operand, ast::Expr::Int(_) | ast::Expr::Float(_))
+        }
+        _ => false,
+    }
 }
 
 /// The name a method is emitted under.
@@ -10027,10 +10078,17 @@ impl<'a> FunctionLowering<'a> {
             .filter(|f| !f.is_static)
             .collect();
 
+        let mut given = BTreeSet::new();
         for (index, ty) in field_types.iter().enumerate() {
             let Some(checked) = checked_fields.get(index) else {
                 continue;
             };
+            if let Some(owner) = self.class_with_first_value(checked) {
+                if given.insert(owner) {
+                    self.call_first_values(this, id, owner, span);
+                }
+                continue;
+            }
             let value = if let Some(default) = &checked.default {
                 // The default sits outside the constructor's own span, so it
                 // is asked about by itself.
@@ -10063,6 +10121,75 @@ impl<'a> FunctionLowering<'a> {
                 span,
             );
         }
+    }
+
+    fn class_with_first_value(&self, field: &zirk_sema::FieldInfo) -> Option<u32> {
+        gives_first_value(self.checked, field)
+            .filter(|_| self.module.linked_apart)
+            .filter(|&owner| owner < self.instance_base)
+    }
+
+    fn call_first_values(&mut self, this: SlotId, id: u32, owner: u32, span: Span) {
+        let object = self.emit(InstKind::Load(this), IrType::Object(id), span);
+        let callee = first_values_symbol(&self.module.objects[owner as usize].name);
+        let call = self.emit(
+            InstKind::Call {
+                callee,
+                args: vec![object],
+            },
+            IrType::Void,
+            span,
+        );
+        self.lower_throws_check(call, IrType::Void, span);
+    }
+
+    /// The function that [`first_values_symbol`] names.
+    fn run_first_values(mut self, class: &ast::ClassDecl, id: u32) -> (Function, Vec<Function>) {
+        let span = class.name.span;
+        self.return_type = IrType::Void;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        self.current_class = Some(id);
+        self.lower_stack_check(span);
+        let this = self.declare_slot("this", IrType::Object(id), span);
+        let fields: Vec<(u32, ast::Expr)> = (self.checked.classes[id as usize].fields.iter())
+            .filter(|field| !field.is_static)
+            .zip(0..)
+            .filter(|(field, _)| gives_first_value(self.checked, field) == Some(id))
+            .filter_map(|(field, index)| Some((index, field.default.clone()?)))
+            .filter(|(_, value)| !self.awaits_generated_member(value.span()))
+            .collect();
+        for (index, value) in fields {
+            let ty = self.module.objects[id as usize].fields[index as usize].ty;
+            let value = self.lower_declared_default(&value, ty);
+            let value = self.spill(value, ty, span);
+            let object = self.emit(InstKind::Load(this), IrType::Object(id), span);
+            let value = self.emit(InstKind::Load(value), ty, span);
+            self.emit_effect(
+                InstKind::StoreField {
+                    object,
+                    index,
+                    value,
+                },
+                span,
+            );
+        }
+        self.terminate(Terminator::Return(None));
+        self.scopes.pop();
+
+        let lifted = std::mem::take(&mut self.lifted);
+        let lowered = Function {
+            name: first_values_symbol(&self.checked.classes[id as usize].name),
+            params: vec![this],
+            return_type: IrType::Void,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        };
+        (lowered, lifted)
     }
 
     /// The default value of a type, if it has one.
@@ -37044,7 +37171,8 @@ impl<'a> FunctionLowering<'a> {
             // The nearest base with a written constructor gives its own fields
             // their values, and those of the classes that it extends.
             let base = self.checked.base_with_constructor(id);
-            let fields: Vec<(u32, IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
+            let fields: Vec<(u32, IrType, Option<ast::Expr>, Option<u32>)> = self.module.objects
+                [id as usize]
                 .fields
                 .iter()
                 .map(|field| field.ty)
@@ -37058,9 +37186,21 @@ impl<'a> FunctionLowering<'a> {
                 .filter(|((_, field), _)| {
                     base.is_none_or(|base| !self.checked.extends_or_is(base, field.owner))
                 })
-                .map(|((ty, field), index)| (index, ty, field.default.clone()))
+                .map(|((ty, field), index)| {
+                    let owner = self.class_with_first_value(field);
+                    (index, ty, field.default.clone(), owner)
+                })
                 .collect();
-            for (index, ty, default) in fields {
+            let mut given = BTreeSet::new();
+            for (index, ty, default, owner) in fields {
+                if let Some(owner) = owner {
+                    if given.insert(owner) {
+                        let slot = self.spill(object, IrType::Object(id), span);
+                        self.call_first_values(slot, id, owner, span);
+                        object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
+                    }
+                    continue;
+                }
                 let value = match default {
                     Some(expr) => self.lower_field_default(&expr, ty, id),
                     None => match self.default_value(ty, span) {
