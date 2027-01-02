@@ -507,6 +507,14 @@ const PROCESSORS_FOR_TWO: usize = 4;
 /// with half the processor time for each one, and 7 and 9 answered fewer still.
 /// What computes for long has threads of its own.
 const MOST_ANSWERING: usize = 3;
+/// The most while they answer little. Nearly all of their time then goes to the
+/// network of the system, and on macOS a third one takes it from the others: it
+/// answered a fifth fewer. On Linux three answered a fifth more than two.
+const MOST_WITH_LITTLE: usize = if cfg!(target_os = "macos") {
+    2
+} else {
+    MOST_ANSWERING
+};
 /// Those and the first one.
 const REACTORS: usize = MOST_ANSWERING + 1;
 
@@ -593,10 +601,19 @@ fn reactor_in(sharing: usize) -> usize {
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
     if ANSWERS_HERE.load(Ordering::Relaxed) {
         // The first one answers nothing by itself.
-        1 + next % others
+        1 + next % answering(others, answer_time::is_little())
     } else {
         next % (others + 1)
     }
+}
+
+/// How many of the reactors besides the first answer.
+fn answering(others: usize, little: bool) -> usize {
+    others.min(if little {
+        MOST_WITH_LITTLE
+    } else {
+        MOST_ANSWERING
+    })
 }
 
 /// A stream that follows its connection from one reactor to the other.
@@ -990,6 +1007,62 @@ pub(crate) mod answer_time {
 
     pub(super) fn is_long() -> bool {
         IS_LONG.load(Ordering::Relaxed)
+    }
+
+    /// Nanoseconds up to which the reactors answer little. With a third one,
+    /// macOS answered a tenth more when they took 3,000 and a fifth fewer when
+    /// they took 1,800.
+    pub(super) const LITTLE: u64 = 2_400;
+    /// Answers that are looked at together, and those that a reactor adds up by
+    /// itself before.
+    const LOOKED_AT: u64 = 1_024;
+    const TOGETHER: u64 = 128;
+
+    static IS_LITTLE: AtomicBool = AtomicBool::new(false);
+    static TOOK: AtomicU64 = AtomicU64::new(0);
+    static ANSWERS: AtomicU64 = AtomicU64::new(0);
+    static CHANGES_HERE: Mutex<Changes> = Mutex::new(Changes {
+        last: None,
+        hold: HOLD,
+    });
+
+    pub(super) fn is_little() -> bool {
+        IS_LITTLE.load(Ordering::Relaxed)
+    }
+
+    /// Notes what a reactor took to answer a request by itself.
+    pub(crate) fn here(took: std::time::Duration) {
+        thread_local! {
+            static MINE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        if MOST_WITH_LITTLE == MOST_ANSWERING || processors() < MOST_ANSWERING {
+            return;
+        }
+        let (answers, sum) = MINE.get();
+        let (answers, sum) = (answers + 1, sum + took.as_nanos() as u64);
+        if answers < TOGETHER {
+            MINE.set((answers, sum));
+            return;
+        }
+        MINE.set((0, 0));
+        TOOK.fetch_add(sum, Ordering::Relaxed);
+        if ANSWERS.fetch_add(answers, Ordering::Relaxed) + answers < LOOKED_AT {
+            return;
+        }
+        // Another thread may do the same now. What it takes is missing here,
+        // and the next look corrects it.
+        let answers = ANSWERS.swap(0, Ordering::Relaxed).max(1);
+        let now = TOOK.swap(0, Ordering::Relaxed) / answers < LITTLE;
+        if now != is_little()
+            && CHANGES_HERE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .allows(Instant::now())
+        {
+            IS_LITTLE.store(now, Ordering::Relaxed);
+            // It stays odd or even, and every connection chooses again.
+            SHARING.fetch_add(2, Ordering::AcqRel);
+        }
     }
 
     /// Runs what answers a request, and times one of every few.
@@ -1391,6 +1464,14 @@ mod tests {
         assert!(ConnectionPlace::crowded(false, few + 1));
         assert!(ConnectionPlace::crowded(true, few));
         assert!(!ConnectionPlace::crowded(true, few / 2));
+    }
+
+    #[test]
+    fn fewer_reactors_answer_little_only_where_they_answer_more() {
+        let little = if cfg!(target_os = "macos") { 2 } else { 3 };
+        assert_eq!([1, 2, 3].map(|others| answering(others, false)), [1, 2, 3]);
+        assert_eq!(answering(1, true), 1);
+        assert_eq!(answering(3, true), little);
     }
 
     #[test]
