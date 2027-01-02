@@ -150,7 +150,8 @@ impl Connection {
             transfer_timeout,
         );
         let claim = kept.claim();
-        let serving = serve_http1_stream(
+        // Boxed, or the future below would make room for it twice.
+        let serving = Box::pin(serve_http1_stream(
             stream,
             self.secure,
             HttpTimeouts {
@@ -167,8 +168,9 @@ impl Connection {
                 queue: Mutex::new(None),
             }),
             Arc::default(),
-        );
-        place.spawn_alone(async move {
+        ));
+        place.spawn_alone(|place| async move {
+            let _place = place;
             // However it ends, its peer was answered or is gone.
             let ended = tokio::select! {
                 biased;
