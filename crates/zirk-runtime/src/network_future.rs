@@ -1930,21 +1930,45 @@ mod tests {
 
         const CONNECTIONS: usize = 4;
         const ROUNDS: u8 = 60;
+        /// In the first ones the peers wait for each other around each change,
+        /// so all of them ask while the connections are shared. Later, one that
+        /// stays in the first reactor may end it before the second one wakes.
+        const TOGETHER: u8 = 20;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let met = Arc::new(AtomicUsize::new(0));
+        let meet = move |times: usize| {
+            met.fetch_add(1, Ordering::AcqRel);
+            let start = std::time::Instant::now();
+            while met.load(Ordering::Acquire) < times * CONNECTIONS {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::yield_now();
+            }
+        };
         // Each byte comes back one higher, whoever serves it.
         let peers: Vec<_> = (0..CONNECTIONS)
             .map(|number| {
                 let mut peer = std::net::TcpStream::connect(address).unwrap();
                 let (served, _) = listener.accept().unwrap();
                 served.set_nonblocking(true).unwrap();
+                let meet = meet.clone();
                 let asks = std::thread::spawn(move || {
                     let limit = Some(std::time::Duration::from_secs(20));
                     peer.set_read_timeout(limit).unwrap();
                     for round in 0..ROUNDS {
                         // The sharing starts and ends while they wait and ask.
-                        if number == 0 && round % 10 == 9 {
-                            SHARING.fetch_add(1, Ordering::AcqRel);
+                        if round % 10 == 9 {
+                            let change = usize::from(round / 10);
+                            let together = round < TOGETHER;
+                            if together {
+                                meet(2 * change + 1);
+                            }
+                            if number == 0 {
+                                SHARING.fetch_add(1, Ordering::AcqRel);
+                            }
+                            if together {
+                                meet(2 * change + 2);
+                            }
                         }
                         std::io::Write::write_all(&mut peer, &[round]).unwrap();
                         let mut byte = [0];
