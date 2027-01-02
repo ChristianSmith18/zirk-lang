@@ -286,8 +286,7 @@ fn hold_little_memory() {
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
-    // The allocator waits 10 ms before it gives back what is free, in which a
-    // server answers hundreds of requests.
+    // How long the allocator waits before it gives back what is free.
     #[cfg(target_env = "musl")]
     {
         unsafe extern "C" {
@@ -298,8 +297,27 @@ fn hold_little_memory() {
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
             // SAFETY: the library of this program's allocator has the function,
             // and the option is a number of milliseconds.
-            unsafe { mi_option_set(PURGE_DELAY, 1) };
+            unsafe {
+                mi_option_set(
+                    PURGE_DELAY,
+                    kept_free(crate::machine_memory::bytes()) as libc::c_long,
+                )
+            };
         }
+    }
+}
+
+/// For how many milliseconds free memory waits to be used again. Each piece that
+/// goes back costs the system as much as filling it, so many uploads at once go
+/// twice as fast with a wait, and take up to 40 MB more. A small container has
+/// no room for those.
+#[cfg(any(test, target_env = "musl"))]
+fn kept_free(memory: Option<usize>) -> u32 {
+    const ROOM: usize = 512 * 1024 * 1024;
+    if memory.is_some_and(|memory| memory < ROOM) {
+        1
+    } else {
+        20
     }
 }
 
@@ -667,6 +685,14 @@ mod tests {
             }
             result.lock().unwrap().take().unwrap()
         })
+    }
+
+    #[test]
+    fn a_small_container_gets_its_free_memory_back_at_once() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(kept_free(Some(256 * MIB)), 1);
+        assert_eq!(kept_free(Some(512 * MIB)), 20);
+        assert_eq!(kept_free(None), 20);
     }
 
     #[test]
