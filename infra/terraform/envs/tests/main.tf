@@ -67,6 +67,8 @@ module "vm" {
     zirk-run     = var.run_id
     zirk-minutes = tostring(var.max_minutes)
     zirk-filter  = var.test_filter
+    zirk-kit     = var.kit_program
+    zirk-only    = var.kit_only ? "kit" : ""
     zirk-suite   = file("${local.guest}/suite.sh")
     zirk-nextest = file("${local.guest}/nextest.toml")
   })

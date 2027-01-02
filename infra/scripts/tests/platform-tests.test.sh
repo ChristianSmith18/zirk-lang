@@ -104,6 +104,13 @@ tar czf "$WORK/kit.tar.gz" -C "$WORK/kit" . ; tar czf "$WORK/bad.tar.gz" -C "$WO
 try run HEAD --dry-run --kit "$WORK/kit.tar.gz" || fail "refused a good kit"
 try run HEAD --dry-run --kit "$WORK/bad.tar.gz" && fail "accepted a kit without waits.sh"
 try run HEAD --dry-run --only linux --kit "$WORK/kit.tar.gz" && fail "accepted a kit without its machine"
+try run HEAD --dry-run --kit "$WORK/kit.tar.gz" --kit-program cases.sh && fail "accepted a kit without its program"
+try run HEAD --dry-run --kit "$WORK/kit.tar.gz" --kit-program ../waits.sh && fail "accepted a program outside the kit"
+try run HEAD --dry-run --kit-only && fail "accepted only the kit, without a kit"
+try run HEAD --dry-run --kit-only --only windows --kit "$WORK/kit.tar.gz" && fail "sent the kit to another machine"
+try run HEAD --dry-run --kit-only --kit "$WORK/kit.tar.gz" || fail "refused to run only the kit"
+grep -qx 'Systems  linux-arm' "$WORK/output" || fail "only the kit used other machines"
+grep -q '^Limit    60 minutes, about USD 0.40' "$WORK/output" || fail "only the kit did not have its own limit"
 
 reset
 try status || fail "status failed with nothing left"

@@ -286,14 +286,24 @@ mod tests {
         assert!(!Path::new(&path).exists());
 
         // Another folder takes its place.
-        let moved = folder.with_extension("moved");
-        std::fs::rename(&folder, &moved).unwrap();
-        std::fs::create_dir(&folder).unwrap();
-        assert!(!opened.is_current());
-        drop(StoredFile::create(Some(opened)).unwrap());
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
-        std::fs::remove_dir_all(moved).unwrap();
+        #[cfg(unix)]
+        {
+            let moved = folder.with_extension("moved");
+            std::fs::rename(&folder, &moved).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            assert!(!opened.is_current());
+            drop(StoredFile::create(Some(opened)).unwrap());
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+            std::fs::remove_dir_all(moved).unwrap();
+        }
+        // Windows does not let anyone move a folder that is open.
+        #[cfg(windows)]
+        {
+            assert!(std::fs::rename(&folder, folder.with_extension("moved")).is_err());
+            assert!(opened.is_current());
+            drop(opened);
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 
