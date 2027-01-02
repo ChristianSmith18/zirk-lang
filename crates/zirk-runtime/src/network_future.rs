@@ -27,6 +27,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
         crate::network_hooks::set_driver(crate::network_hooks::Driver {
             wake: relief::wake_driver,
             run_while_idle: relief::drive_while_idle,
+            run_between_tasks: relief::drive_between_tasks,
             settle: relief::settle,
         });
         let reactor = tokio::runtime::Builder::new_current_thread()
@@ -62,6 +63,10 @@ mod beside {
 
     /// Rounds of woken operations before the reactor looks at the system.
     const ROUNDS: usize = 16;
+    /// Operations polled before the program may run what they woke. Without a
+    /// pause, all the requests that arrive together are read before the first
+    /// one starts, and they stay together from then on.
+    const TOGETHER: usize = 64;
 
     struct Woken {
         operations: VecDeque<Arc<Operation>>,
@@ -158,8 +163,13 @@ mod beside {
     }
 
     /// Polls every woken operation of `reactor`. `context` is woken when there
-    /// are more.
-    pub(super) fn poll(reactor: usize, context: &Context<'_>) {
+    /// are more. After many, it stops as soon as `wanted` says that the thread
+    /// has something else to do.
+    pub(super) fn poll(
+        reactor: usize,
+        context: &mut Context<'_>,
+        mut wanted: impl FnMut(&mut Context<'_>) -> bool,
+    ) -> bool {
         /// What the operations answered here joined the collector, which must
         /// not wait for a thread that waits for the system.
         struct Turn;
@@ -171,20 +181,30 @@ mod beside {
         }
 
         let _turn = (reactor > 0).then_some(Turn);
+        let mut polled = 0;
         for _ in 0..ROUNDS {
-            let operations = {
+            let mut operations = {
                 let mut woken = woken(reactor);
                 if woken.operations.is_empty() {
                     woken.runner = Some(context.waker().clone());
-                    return;
+                    return false;
                 }
                 std::mem::take(&mut woken.operations)
             };
-            for operation in operations {
+            while let Some(operation) = operations.pop_front() {
                 operation.poll(reactor);
+                polled += 1;
+                if polled % TOGETHER == 0 && wanted(context) {
+                    // What is left goes before what was woken meanwhile.
+                    let mut woken = woken(reactor);
+                    operations.append(&mut woken.operations);
+                    woken.operations = operations;
+                    return true;
+                }
             }
         }
         context.waker().wake_by_ref();
+        false
     }
 
     /// Nobody runs the first reactor from now on, so nobody has to be woken.
@@ -246,6 +266,7 @@ mod relief {
     use std::pin::pin;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
     use std::thread::Thread;
     use std::time::{Duration, Instant};
 
@@ -281,7 +302,11 @@ mod relief {
     async fn until(notice: &Notify) {
         let mut notice = pin!(notice.notified());
         poll_fn(|context| {
-            super::beside::poll(0, context);
+            if super::beside::poll(0, context, |context| {
+                notice.as_mut().poll(context).is_ready()
+            }) {
+                return Poll::Ready(());
+            }
             notice.as_mut().poll(context)
         })
         .await;
@@ -323,6 +348,35 @@ mod relief {
         true
     }
 
+    /// Runs the reactor once on this thread, without waiting for anything, so
+    /// that what the last tasks answered does not wait for all the others.
+    pub(crate) fn drive_between_tasks() {
+        let Some(runtime) = super::NETWORK_RUNTIME.get() else {
+            return;
+        };
+        if super::CROWDED.load(Ordering::Relaxed)
+            || STANDING_IN.load(Ordering::SeqCst)
+            || TAKEN.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let _place = Place::take();
+        runtime.block_on(async {
+            // Looks at the system between both.
+            for look in [true, false] {
+                poll_fn(|context| {
+                    super::beside::poll(0, context, |_| true);
+                    Poll::Ready(())
+                })
+                .await;
+                if look {
+                    tokio::task::yield_now().await;
+                }
+            }
+            super::beside::leave();
+        });
+    }
+
     /// Turns of the reactor that let stopped operations end, and those that end
     /// because of them.
     const LAST_TURNS: usize = 16;
@@ -358,8 +412,8 @@ mod relief {
         runtime.block_on(async {
             for _ in 0..LAST_TURNS {
                 poll_fn(|context| {
-                    super::beside::poll(0, context);
-                    std::task::Poll::Ready(())
+                    super::beside::poll(0, context, |_| false);
+                    Poll::Ready(())
                 })
                 .await;
                 tokio::task::yield_now().await;
@@ -486,7 +540,7 @@ fn start_reactor(number: usize) -> bool {
                 .spawn(move || {
                     REACTOR.set(number);
                     reactor.block_on(std::future::poll_fn(|context| {
-                        beside::poll(number, context);
+                        beside::poll(number, context, |_| false);
                         Poll::<()>::Pending
                     }));
                 })

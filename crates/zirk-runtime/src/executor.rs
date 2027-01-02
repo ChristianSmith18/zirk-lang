@@ -2124,6 +2124,9 @@ impl Drop for Restore {
     }
 }
 
+/// Tasks that run in a row before the network gets a turn.
+const TURNS_WITHOUT_NETWORK: u32 = 64;
+
 /// The scheduling loop. Every executor access goes through a short-lived
 /// `with_exec`; `run_one_turn` is the only thing that hands control to a task,
 /// and it holds no executor borrow while it does.
@@ -2261,6 +2264,11 @@ fn drive(terminate_on_deadline: bool) {
                 turns = turns.wrapping_add(1);
                 if turns.is_multiple_of(256) {
                     context::trim_stacks(Instant::now(), None);
+                }
+                if turns.is_multiple_of(TURNS_WITHOUT_NETWORK)
+                    && let Some(driver) = crate::network_hooks::driver()
+                {
+                    (driver.run_between_tasks)();
                 }
             }
             NextStep::SleepUntil(_) | NextStep::WaitNetwork(_) | NextStep::WaitPool(_) => {
