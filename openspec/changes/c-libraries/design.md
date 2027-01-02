@@ -10,42 +10,37 @@ native {
 
 ## What belongs to a library
 
-Its sources and every `.h` in the folders of its sources, and below them. Symbolic links there are an error. One function returns that list, as names and bytes read once. The build, the hash of a package and the hash of an application all use it.
+Its sources and every `.h` in the folders of its sources, and below them. A source must be in a folder, since the headers of the project root would be those of everything. Symbolic links there are an error, and so are names that are not ASCII or that differ only in capital letters. There is a limit of files and bytes. One function returns that list, read once. The build, the hash of a package and the hash of an application all use those bytes. `.zkinit` is in both hashes, so they also cover which file is in which library.
+
+The build reads a package again after `zirk.lock` was verified, so it computes the hash again from the bytes that it compiles, and compares it.
 
 ## Build
 
-1. The bytes of that list are written to a new private folder with the same layout, and C is compiled there. What is compiled is then what was hashed, even if the project changes meanwhile.
-2. The options are fixed: C17, `-O2`, no link-time optimization, no configuration files. `CPATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `CCC_OVERRIDE_OPTIONS` and similar variables are removed.
-3. The compiler writes which files it read (`-MD`). Each must be in the private folder or in the folders of the system and of the compiler. This refuses `#include "/home/me/secret"`.
-4. Assembly inside C is refused, because `.incbin` reads any file and is not in that list. Clang has `-fno-gnu-inline-asm`. GCC has nothing equal (open point 1).
+1. The list is written to a new private folder with the same layout, and C is compiled there.
+2. The environment starts empty. The options are fixed: C17, `-O2`, no link-time optimization, no configuration files, no tables to unwind, no assembly. Clang is found by an absolute path outside the project, and must refuse assembly in two small files before it is used. GCC cannot refuse it, so it is not accepted.
+3. The compiler first tells which files it would read (`-M`), without text of them in its errors. Each must be in the private folder or in the folders of the system. `/usr/local` and what is installed by hand are not part of the system.
+4. `zirk check` and the editor never compile C.
 
 ## What an object may hold
 
-The object is read before it is linked. The list says what is allowed, and the rest is refused:
+The object is read before it is linked. An exact list says which sections are allowed, by name, type and flags, and the rest is refused. That leaves out initializers and finalizers, tables to unwind, sections for the linker, memory that is both writable and code, and functions that the system chooses at load.
 
-- Sections of code, constants, data, zeroed data, thread data, unwinding and debug information. Initializers and finalizers are refused by name and by type, on the three systems (`.init_array`, `.preinit_array`, `.ctors`, `.init`, `.fini*`, `__mod_init_func`, `__init_offsets`, `.CRT$*`).
-- No indirect functions (`STT_GNU_IFUNC`), whose resolver runs at load.
-- No options for the linker (`.drectve` beyond the default libraries, `LC_LINKER_OPTION`).
-- No global that the runtime defines or needs, such as `zirk_…`, `main`, `malloc` or `write`. The runtime would call the C one, before any question.
-- No global that another library or a package also defines.
+Everything that a library defines gets a name of its own, `zirkc$owner$library$name`, in the table of the object, and only the program sees it. The call from Zirk uses that name. So a `write` or a `getenv` written in C never takes the place of the one of the system, and two libraries can have the same helper.
 
 ## Permission
 
-- The resource is the name of the library. An approval is of one requester and one library.
-- The application asks at the start for all its libraries, in the one question of the start. Each library is listed by itself even if `requires` has only `native.call`. The application does not have to write `native.call`; a package does, as today.
-- Before a call, the runtime checks the library that defines that function. The build knows it from the objects. A function of no library keeps the resource `native functions`.
+- The resource is `C library` and its name, and an approval is of one requester. A saved approval of `native functions` covers no library.
+- The application asks at the start for all its libraries, in the one question of the start, without writing `native.call`. A package must write it, as today.
+- Before a call, the runtime checks the library that defines that function. A function that only another part of the program defines is an error of the build.
 - A refusal throws `PermissionDeniedError`, which can be caught. Without a terminal the answer is no.
-- `zirk run`: an edit of the project's own C asks nothing again, like an edit of its `.zrk`. A package whose C changes has another hash, and loses its approvals.
-- A built program: the hash of each part covers its C. `zirk permissions approve` and `/etc/zirk/permissions` stop counting when it changes, and the changes name the library.
+- `zirk run`: an edit of the project's own C asks nothing again, like an edit of its `.zrk`. Christian chose that. A package whose C changes has another hash, and loses its approvals.
+- A built program: the hash of each part covers its C.
 - A hash without `native` stays as it is, so that no existing `zirk.lock` changes.
 
 ## What this does not give
 
-Once allowed, C can do all that the process can: read its memory, write the approvals of the person, open files, use the network. One approved library can also call another that was refused. The question and the handbook say so.
+Once allowed, C can do all that the process can: read its memory, write the approvals of the person, open files, use the network. One approved library can also do what a refused one would. The question and the handbook say so. The compiler and the headers of the system are not in the hash.
 
-## Open points for review
+## Systems
 
-1. GCC and `.incbin`: require Clang for C libraries, or compile to assembly and refuse its directives? The first is proposed.
-2. A package is verified against `zirk.lock` before the build reads its files again. Should the build compare the bytes it compiles with the verified hash?
-3. Refusing what the runtime needs depends on its list of symbols, which changes between systems. Is hiding every global of the library except those that `extern "C" fn` declares a better base?
-4. Is a table of sections by system enough, or is there another way to run code at load?
+macOS and Linux. On Windows Clang accepts `__asm { }` even with those options, and objects need tables to unwind, so C libraries are refused there until both are solved.

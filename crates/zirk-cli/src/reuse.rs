@@ -97,6 +97,15 @@ impl Input {
         self.digest.as_deref()
     }
 
+    /// A file whose content was read already.
+    pub(crate) fn of(path: &Path, content: &[u8]) -> Option<Self> {
+        Some(Self {
+            path: path.to_path_buf(),
+            canonical: path.canonicalize().ok()?,
+            digest: Some(digest(content)),
+        })
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         Self::read_with_content(path).map(|(input, _)| input)
     }

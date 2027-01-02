@@ -1,0 +1,9 @@
+- [x] 1. Read `native` in a manifest.
+- [x] 2. Read the files of a library once, for the hashes and for the build.
+- [x] 3. Compile them apart, and check what the compiler reads and makes.
+- [x] 4. Give each function of C a name of its own.
+- [x] 5. Ask for each library, and check it before each call.
+- [x] 6. Document it: specification, feature status and release notes.
+- [ ] 7. Try it on Linux.
+- [ ] 8. Security review of the code.
+- [ ] 9. Run the full suite and `openspec validate --strict`.

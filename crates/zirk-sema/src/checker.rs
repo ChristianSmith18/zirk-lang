@@ -2143,6 +2143,11 @@ pub struct CheckedProgram {
     /// Declared `extern "C" fn` signatures, keyed by name (roadmap Phase 4e,
     /// `ADR-015`).
     pub externs: HashMap<String, ExternSignature>,
+    /// The application or the package that declares each entry of `externs`.
+    pub extern_packages: BTreeMap<String, String>,
+    /// The entries of `externs` that a C library of the program defines. The
+    /// build fills it, since only the compiled library tells.
+    pub native_library: HashMap<String, NativeLibraryFunction>,
     /// The type checker result for every expression, keyed by its span.
     ///
     /// Lowering uses this to know the semantic type of literals and other
@@ -3235,6 +3240,16 @@ pub struct ServiceSpawnInfo {
     pub callback_type: u32,
     pub captures: Vec<Capture>,
     pub capacity_error: Type,
+}
+
+/// The function of a C library of `native` that an `extern "C" fn` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeLibraryFunction {
+    /// Its name in the program.
+    pub symbol: String,
+    /// The application or the package that has the library.
+    pub requester: String,
+    pub library: String,
 }
 
 /// A checked `extern "C" fn` declaration (roadmap Phase 4e, `ADR-015`).
@@ -6656,6 +6671,14 @@ impl<'a> Checker<'a> {
             list_types: self.list_types,
             map_types: self.map_types,
             set_types: self.set_types,
+            extern_packages: (self.extern_files.iter())
+                .map(|(name, file)| {
+                    let identity = self.sources.file(*file).identity();
+                    let package = identity.map_or(APPLICATION_REQUESTER, |own| &own.package);
+                    (name.clone(), package.to_owned())
+                })
+                .collect(),
+            native_library: HashMap::new(),
             externs: self.externs,
             native_consent_calls: self.native_consent_calls,
             expr_types: self.expr_types,

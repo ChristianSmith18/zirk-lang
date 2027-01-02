@@ -802,6 +802,27 @@ always use the logical package name. `zirk.lock` pins exact versions, source,
 revision/integrity, and package root. Development dependencies are excluded
 from normal builds and consumers.
 
+`native` names C libraries of the project, each with its `.c` files:
+
+```text
+native {
+    prices: { sources: ["native/prices.c"]; }
+}
+```
+
+A source is in a folder of the project, and the library also has every `.h` in
+that folder and below. The build compiles them with fixed options, and the
+`extern "C" fn` of whoever has the library reaches its functions. C that runs by
+itself, that has assembly, or that includes a file outside those folders and the
+system is an error. Each library is its own resource of `native.call`, for an
+application too: the program asks for it when it starts, and a call without
+approval throws `PermissionDeniedError`. A package with `native` declares
+`native.call`.
+
+> **Implementation status:** C libraries are built on macOS and Linux with
+> Clang, for the same system. Windows, `--target` and precompiled packages
+> refuse them.
+
 `requires` is one finite list of capability identifiers shared by applications
 and packages. `permissions`, `compile_permissions`, and `during` are removed
 syntax. Package needs propagate through the locked graph with package identity

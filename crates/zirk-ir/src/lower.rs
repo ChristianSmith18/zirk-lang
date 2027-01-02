@@ -38,6 +38,7 @@ use zirk_sema::{
 
 /// The runtime consent check emitted before a package's native call.
 const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+const NATIVE_LIBRARY_CHECK: &str = "zirk_rt_native_library_check";
 
 pub use generators::Generators;
 
@@ -45019,24 +45020,29 @@ impl<'a> FunctionLowering<'a> {
     /// `PermissionDeniedError` if not. It runs before the arguments, so no
     /// value has to survive the branch and control never reaches the call.
     fn lower_native_consent_check(&mut self, package: &str, message: &str, span: Span) {
-        if !self
-            .module
-            .externs
-            .iter()
-            .any(|external| external.name == NATIVE_CALL_CHECK)
-        {
+        self.lower_native_check(NATIVE_CALL_CHECK, &[package], message, span);
+    }
+
+    /// Asks the runtime with `check` and `texts`, and throws
+    /// `PermissionDeniedError` when it answers no.
+    fn lower_native_check(&mut self, check: &str, texts: &[&str], message: &str, span: Span) {
+        if !(self.module.externs.iter()).any(|external| external.name == check) {
             self.module.externs.push(ExternFn {
-                name: NATIVE_CALL_CHECK.into(),
-                params: vec![IrType::String],
+                name: check.into(),
+                params: vec![IrType::String; texts.len()],
                 return_type: IrType::Int(IntWidth::I32),
             });
         }
-        let text = self.module.intern_string(package);
-        let package = self.emit(InstKind::ConstString(text), IrType::String, span);
+        let args = (texts.iter())
+            .map(|text| {
+                let text = self.module.intern_string(text);
+                self.emit(InstKind::ConstString(text), IrType::String, span)
+            })
+            .collect();
         let allowed = self.emit(
             InstKind::Call {
-                callee: NATIVE_CALL_CHECK.into(),
-                args: vec![package],
+                callee: check.into(),
+                args,
             },
             IrType::Int(IntWidth::I32),
             span,
@@ -45088,7 +45094,15 @@ impl<'a> FunctionLowering<'a> {
         // every argument is positional, so this needs none of the
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
-            if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned() {
+            if let Some(function) = self.checked.native_library.get(&name).cloned() {
+                self.lower_native_check(
+                    NATIVE_LIBRARY_CHECK,
+                    &[&function.requester, &function.library],
+                    "no consent to call this C library",
+                    call.span,
+                );
+            } else if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned()
+            {
                 self.lower_native_consent_check(
                     &package,
                     "no consent to call native code",

@@ -447,6 +447,7 @@ mod tests {
         "zirk_rt_json_write_value",
         "zirk_rt_list_remove_value",
         "zirk_rt_native_call_check",
+        "zirk_rt_native_library_check",
         "zirk_str_compare",
         "zirk_str_concat",
         "zirk_str_concat_many",

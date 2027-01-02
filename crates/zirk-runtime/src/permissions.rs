@@ -12,9 +12,10 @@ use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, NetworkPolicyError};
 use zirk_runtime_core::permission_grant::{
     APPLICATION_REQUESTER, DeclaredPermission, FOLDER_OPERATION, FilesystemOperationScope,
-    FilesystemScopeExtent, NATIVE_RESOURCE, PRIVATE_PREFIX, PermissionHistoryAction,
-    PermissionScopes, ResourceScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
-    VerifiedPermissionGrant, named_folder, private_origin, resource_problem,
+    FilesystemScopeExtent, LIBRARY_WARNING, NATIVE_RESOURCE, PRIVATE_PREFIX,
+    PermissionHistoryAction, PermissionScopes, ResourceScopes, SignedPermissionGrant,
+    SignedPermissionHistoryEvent, VerifiedPermissionGrant, library_resource, named_folder,
+    native_library, private_origin, resource_problem,
 };
 
 use zirk_runtime_core::program_permissions::{ProgramList, requests_text};
@@ -222,6 +223,40 @@ pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_v
             .is_some_and(|scopes| scopes.native_call)
     });
     i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
+}
+
+/// Whether `requester` may call its C library `library`, asking the first time.
+/// Generated code calls this before each of its functions, and raises
+/// `PermissionDeniedError` when it answers 0.
+///
+/// # Safety
+/// Both must be live Zirk string handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_native_library_check(
+    requester: *const std::ffi::c_void,
+    library: *const std::ffi::c_void,
+) -> i32 {
+    // SAFETY: generated code passes constant string handles.
+    let (Some(requester), Some(library)) = (unsafe {
+        (
+            crate::string::borrow(requester),
+            crate::string::borrow(library),
+        )
+    }) else {
+        return 0;
+    };
+    // SAFETY: the handles stay live for this call.
+    let (requester, library) = unsafe { (requester.as_str(), library.as_str()) };
+    let approved = LIVE_SCOPES.get().is_some_and(|live| {
+        live.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requesters
+            .get(requester)
+            .is_some_and(|scopes| scopes.native_libraries.contains(library))
+    });
+    i32::from(
+        approved || request_resource_for(requester, "native.call", &library_resource(library)),
+    )
 }
 
 /// Reads whether the person allowed everything, and takes the variable away,
@@ -939,7 +974,10 @@ fn scope_contains(scopes: &ResourceScopes, capability: &str, resource: &str) -> 
         "secrets.read" => scopes.environment_secrets.contains(resource),
         "process.execute" => scopes.process_execute.contains(resource),
         "process.shell" => scopes.process_shell.contains(resource),
-        "native.call" => scopes.native_call,
+        "native.call" => match native_library(capability, resource) {
+            Some(library) => scopes.native_libraries.contains(library),
+            None => scopes.native_call,
+        },
         _ => false,
     }
 }
@@ -1003,7 +1041,12 @@ fn add_scope(scopes: &mut ResourceScopes, capability: &str, resource: &str) {
         return;
     }
     if capability == "native.call" {
-        scopes.native_call = true;
+        match native_library(capability, resource) {
+            Some(library) => {
+                scopes.native_libraries.insert(library.to_owned());
+            }
+            None => scopes.native_call = true,
+        }
         return;
     }
     if capability == "environment.list_names" {
@@ -1079,8 +1122,12 @@ fn prompt_text(
         ""
     };
     let extent = extent.map_or_else(String::new, |extent| format!("  Extent: {extent}\n"));
+    let warning = match native_library(capability, resource) {
+        Some(_) => LIBRARY_WARNING,
+        None => "",
+    };
     format!(
-        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n{extent}  Requested by: {}\nAllow this {question} operation{duration}? [y/N] ",
+        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n{extent}  Requested by: {}\n{warning}Allow this {question} operation{duration}? [y/N] ",
         escape_display(project),
         escape_display(operation),
         escape_display(capability),
@@ -1229,7 +1276,9 @@ fn save_approval(
     if started_directly() {
         return true;
     }
-    let declared = if identity == APPLICATION_REQUESTER {
+    // `native` already says that the application has the library.
+    let in_requires = native_library(capability, resource).is_none();
+    let declared = if identity == APPLICATION_REQUESTER && in_requires {
         add_manifest_requirement(capability)
     } else {
         ensure_manifest_exists()
