@@ -7,6 +7,9 @@ use zirk_runtime::{
     zirk_rt_sleep_checked, zirk_rt_spawn_checked, zirk_rt_timer_after_checked,
 };
 
+/// The tasks that an executor admits, apart from its root.
+const CHILDREN: usize = 24_576 - 1;
+
 extern "C-unwind" fn completed_task(_: *mut c_void) -> usize {
     41
 }
@@ -23,9 +26,9 @@ extern "C-unwind" fn timer_task(_: *mut c_void) -> usize {
 }
 
 extern "C-unwind" fn root() {
-    // The root itself consumes one of the executor's 4096 active-task slots.
-    // Keep the children ready until the 4096th total slot is occupied.
-    for _ in 0..4095 {
+    // The root itself consumes one of the executor's 24,576 active-task slots.
+    // Keep the children ready until the last slot is occupied.
+    for _ in 0..CHILDREN {
         let mut status = u32::MAX;
         // SAFETY: this runs as the executor root; the thunk and null capture
         // satisfy the checked spawn ABI, and status is a writable local.
@@ -57,7 +60,7 @@ extern "C-unwind" fn root() {
 }
 
 #[test]
-fn checked_spawn_abi_rejects_4097th_active_task_and_reuses_capacity() {
+fn checked_spawn_abi_rejects_one_active_task_too_many_and_reuses_capacity() {
     // SAFETY: the test supplies one valid root function and the runtime owns
     // the executor lifetime for the duration of this call.
     unsafe { zirk_rt_run_main(root) };
@@ -66,8 +69,8 @@ fn checked_spawn_abi_rejects_4097th_active_task_and_reuses_capacity() {
 extern "C-unwind" fn cancel_root() {
     // Fill every child slot with a task suspended on a real timer, retaining
     // each handle so cancellation traverses the public ABI for all children.
-    let mut jobs = Vec::with_capacity(4095);
-    for _ in 0..4095 {
+    let mut jobs = Vec::with_capacity(CHILDREN);
+    for _ in 0..CHILDREN {
         let mut status = u32::MAX;
         // SAFETY: the checked ABI receives a valid thunk and writable status.
         let id = unsafe { zirk_rt_spawn_checked(sleeping_task, std::ptr::null_mut(), &mut status) };
@@ -121,10 +124,10 @@ extern "C-unwind" fn cancel_root() {
     // Refill all released permits with tasks that remain suspended on timers,
     // so capacity cannot be reused accidentally because a fast callback
     // completes while this root is filling the quota.
-    let mut refill_jobs = Vec::with_capacity(4095);
+    let mut refill_jobs = Vec::with_capacity(CHILDREN);
     let mut accepted = 0;
     let mut retries = 0;
-    while accepted < 4095 {
+    while accepted < CHILDREN {
         let mut status = u32::MAX;
         // SAFETY: the root task and output slot satisfy checked spawn's ABI.
         let id = unsafe { zirk_rt_spawn_checked(sleeping_task, std::ptr::null_mut(), &mut status) };

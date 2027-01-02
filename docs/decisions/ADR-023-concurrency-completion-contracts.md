@@ -29,7 +29,7 @@ retains it through the task control block until exactly-once consumption.
 one-word scheduler result. Void-like results use zero. Managed outcome and
 combinator APIs remain gated until cohort and failure semantics are complete.
 
-Each executor admits at most 4,096 nonterminal tasks and 4,096 armed timers.
+Each executor admits at most 24,576 nonterminal tasks and 24,576 armed timers.
 Saturation is surfaced as a typed `TaskCapacityError` or `TimerCapacityError`
 through ordinary language exception propagation; the ABI never encodes a
 failure as a task ID sentinel. Task capacity is released after terminal
@@ -46,7 +46,7 @@ The public service contract is `application.spawn_service(fn(ServiceContext): Vo
 The app supervisor follows this lifecycle:
 
 The independent background quota is 256 active jobs and rejects saturation
-with `BackgroundCapacityError`. If the executor's separate 4,096-task quota is
+with `BackgroundCapacityError`. If the executor's separate 24,576-task quota is
 reached first, admission reports `TaskCapacityError`; the source runtime ABI
 keeps these causes distinct. A terminal background job releases its slot.
 
