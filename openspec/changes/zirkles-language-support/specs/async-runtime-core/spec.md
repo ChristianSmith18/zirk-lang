@@ -2,8 +2,8 @@
 
 ### Requirement: Executor task and timer admission is bounded
 
-Each executor SHALL admit at most 16,384 nonterminal tasks, including its root
-task, and at most 16,384 occupied timer permits. Admission beyond either limit
+Each executor SHALL admit at most 24,576 nonterminal tasks, including its root
+task, and at most 24,576 occupied timer permits. Admission beyond either limit
 SHALL report a typed capacity error to the caller and SHALL NOT create a task,
 timer, scope registration, or retained capture root. A task releases its
 active-task permit when it reaches any
@@ -38,7 +38,7 @@ outside that executor.
 
 #### Scenario: task admission reaches the executor ceiling
 
-- **WHEN** an executor, including its root task, has 16,384 nonterminal tasks
+- **WHEN** an executor, including its root task, has 24,576 nonterminal tasks
   and another task is requested
 - **THEN** the request returns a typed task-capacity error and does not
   register or schedule another task
@@ -51,7 +51,7 @@ outside that executor.
 
 #### Scenario: timer admission reaches the executor ceiling
 
-- **WHEN** an executor has 16,384 armed timers and another timer is requested
+- **WHEN** an executor has 24,576 armed timers and another timer is requested
 - **THEN** the request returns a typed timer-capacity error without parking a
   caller or retaining a callback capture
 

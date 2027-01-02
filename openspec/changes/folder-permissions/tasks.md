@@ -2,5 +2,5 @@
 - [x] 2. Ask for it, save it and check each operation with the real path.
 - [x] 3. The same for an approved program and for the file of a server.
 - [x] 4. Document it.
-- [ ] 5. Try it on a server with `/etc/zirk/permissions`, and with the uploads of Zirkles.
-- [ ] 6. Run the full suite and `openspec validate --strict`.
+- [x] 5. Try it on a server with `/etc/zirk/permissions`. The uploads of Zirkles are tried in its repository.
+- [x] 6. Run the full suite and `openspec validate --strict`.

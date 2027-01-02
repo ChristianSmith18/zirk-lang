@@ -169,6 +169,13 @@ Commands and permissions:
   `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
   parameters.
+- The closure of `Mutex.with` and `RwLock.write` can modify a list, a map, or an
+  object that the lock protects, and call the methods of its class. No part of it
+  leaves the closure except as a `clone()`.
+- `names ?? []` takes the type of `names`, as do `Map()` and other values with no
+  type of their own.
+- `ZonedDateTime` and `TimeZone` have a text:
+  `2024-07-01T08:00:00-04:00[America/New_York]`.
 - The pipe operator: `value |> step(argument)`.
 - `Ok()` builds and matches a `Result` whose success is `Void`.
 - `value as Shape` takes a class value up to a contract it implements, and a

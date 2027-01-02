@@ -19,8 +19,7 @@ use zirk_runtime_core::http_values::HttpRequestValues;
 use crate::http_limits::{ServerLimits, handler_expired};
 use crate::http_runtime::{HttpResponseValues, HttpRuntimeError, HttpServerIo};
 use crate::network_transport::{
-    AcceptError, NetworkTransportError, PendingTlsStream, TcpListener, TlsListener,
-    classify_accept_error,
+    AcceptError, NetworkTransportError, TcpListener, classify_accept_error,
 };
 use crate::task::TaskId;
 
@@ -40,15 +39,59 @@ pub(crate) const MOST_AT_ONCE: u64 = 8_000;
 /// time, when it runs fewer handlers. Each one takes up to two tasks.
 const LEAST_STREAMS: usize = 256;
 
+/// Tasks that a busy server always leaves to the program.
+const FOR_THE_PROGRAM: usize = 512;
+
+/// Requests that the HTTP/2 connections may hand over at the same time: as many
+/// as handlers, while there are tasks for them and for every connection.
+fn streams(limits: &Limits) -> usize {
+    let free = crate::task::MAX_ACTIVE_TASKS - FOR_THE_PROGRAM;
+    let for_streams = free.saturating_sub(2 * limits.max_connections) / 2;
+    limits.max_handlers.min(for_streams).max(LEAST_STREAMS)
+}
+
+/// The tasks of every connection fit, whatever the server asks for.
+const _: () = assert!(
+    2 * MOST_AT_ONCE as usize + 2 * LEAST_STREAMS + FOR_THE_PROGRAM
+        <= crate::task::MAX_ACTIVE_TASKS
+);
+
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
     Tcp(TcpListener),
-    Tls(TlsListener),
+    Tls(Box<dyn SecureListener>),
+}
+
+/// What a server asks of TLS once a listener with a certificate exists.
+pub(crate) struct SecureServers {
+    pub listener: fn(u64, TaskId) -> Option<Box<dyn SecureListener>>,
+    pub stream: fn(u64) -> Result<HttpServerIo, i32>,
+}
+
+pub(crate) static SECURE_SERVERS: std::sync::OnceLock<SecureServers> = std::sync::OnceLock::new();
+
+/// A listener whose connections start with a handshake. Only what opens one
+/// names its type, so a server without certificates does not carry TLS.
+pub(crate) trait SecureListener {
+    fn socket(&self) -> &tokio::net::TcpListener;
+    fn pending(
+        &self,
+        stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
+    ) -> Box<dyn PendingSecure>;
+    /// Returns the listener to its handle, if that is still open.
+    fn give_back(self: Box<Self>, handle: u64);
+}
+
+/// An accepted connection before its handshake.
+pub(crate) trait PendingSecure: Send {
+    fn handshake(self: Box<Self>, timeout: Duration)
+    -> Result<HttpServerIo, NetworkTransportError>;
 }
 
 pub(crate) enum Pending {
     Tcp(tokio::net::TcpStream),
-    Tls(PendingTlsStream),
+    Tls(Box<dyn PendingSecure>),
 }
 
 /// Bounds of one serving call.
@@ -258,7 +301,7 @@ where
     let reuse = limits.reuse.then(|| Reuse {
         budget: Arc::clone(&budget),
         phase: phase_updates,
-        streams: Arc::new(Semaphore::new(limits.max_handlers.max(LEAST_STREAMS))),
+        streams: Arc::new(Semaphore::new(streams(limits))),
         bodies: crate::http_body_memory::BodyMemory::new(&limits.server),
         here: limits.shared.then(|| {
             crate::http_here::Here::new(
@@ -381,20 +424,19 @@ fn serve_pending(
     mut reuse: Option<Reuse>,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
-    let (stream, secure) =
-        match pending {
-            Pending::Tcp(stream) => (HttpServerIo::from(stream), false),
-            Pending::Tls(pending) => (
-                HttpServerIo::from(pending.handshake(header_timeout).map_err(
-                    |error| match error {
-                        NetworkTransportError::Timeout => HttpRuntimeError::Timeout,
-                        NetworkTransportError::Cancelled => HttpRuntimeError::Cancelled,
-                        _ => HttpRuntimeError::Protocol,
-                    },
-                )?),
-                true,
-            ),
-        };
+    let (stream, secure) = match pending {
+        Pending::Tcp(stream) => (HttpServerIo::from(stream), false),
+        Pending::Tls(pending) => (
+            pending
+                .handshake(header_timeout)
+                .map_err(|error| match error {
+                    NetworkTransportError::Timeout => HttpRuntimeError::Timeout,
+                    NetworkTransportError::Cancelled => HttpRuntimeError::Cancelled,
+                    _ => HttpRuntimeError::Protocol,
+                })?,
+            true,
+        ),
+    };
     let client = stream.client();
     if let Some(here) = reuse.as_mut().and_then(|reuse| reuse.here.as_mut()) {
         here.client = client;

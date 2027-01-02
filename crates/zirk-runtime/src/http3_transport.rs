@@ -784,7 +784,8 @@ pub(crate) fn serve_endpoint_with_limits(
         let connection_served = std::sync::Arc::clone(&served);
         let handshake_slots = std::sync::Arc::clone(&handshake_slots);
         let mut request_limit = admission.subscribe_to_limit();
-        let task = crate::executor::spawn(move || {
+        // At task capacity the connection is dropped, which closes it.
+        let Ok(task) = crate::executor::try_spawn(move || {
             let handshake = crate::network_future::block_on_current(
                 crate::network_future::spawn_on_reactor(async move {
                     let _pending = pending_handshake;
@@ -849,7 +850,10 @@ pub(crate) fn serve_endpoint_with_limits(
                 }
             }
             0
-        });
+        }) else {
+            crate::executor::yield_now();
+            continue;
+        };
         connection_tasks.push_back(task);
         crate::executor::yield_now();
     }
@@ -965,7 +969,8 @@ fn serve_connection(
         let task_failure = std::sync::Arc::clone(&handler_failure);
         let response_admission = std::sync::Arc::clone(&admission);
         let task_cancellation = Arc::clone(&cancellation);
-        let task = crate::executor::spawn(move || {
+        // Without room for another task, the stream is answered with an error.
+        let Ok(task) = crate::executor::try_spawn(move || {
             if task_cancellation.is_cancelled() {
                 return 0;
             }
@@ -1023,7 +1028,9 @@ fn serve_connection(
                     .get_or_insert(error);
             }
             1
-        });
+        }) else {
+            continue;
+        };
         cancellation.register(executor, task);
         admission.register_handler(task);
         active_tasks.push_back(task);

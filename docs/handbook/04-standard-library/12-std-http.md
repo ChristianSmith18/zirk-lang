@@ -1319,7 +1319,8 @@ fn main(): Void {
   of 1 KiB per second. `handler_timeout_ms` counts only the time that the handler
   takes between two reads, not the time that the client takes to send.
 - Half of `max_handler_tasks` can receive these bodies at the same time, from 16 to
-  256: 256 without configuration. The next one is answered with 503, and the other
+  256: 256 without configuration, and fewer in a container with less than 512 MiB.
+  The next one is answered with 503, and the other
   handlers stay free for the rest of the requests.
 - The parts that the handler takes whole are in memory, and count in
   `max_body_memory_bytes`. When there is no room in 30 seconds, the handler gets
@@ -1478,21 +1479,23 @@ queue, and each worker iteration yields after at most 64 KiB of output.
 Synchronous codec polling has a cumulative two-second CPU budget per body.
 Invalid and unsupported codings fail closed.
 
-The server negotiates `br`, `gzip`, and `deflate` for buffered responses up to
-16 MiB, compresses on a Tokio worker, adds `Vary: Accept-Encoding`, and drops
-the original `ETag` and `Content-Length` before Hyper writes the encoded
+The server negotiates `gzip` and `deflate` for buffered responses up to 16 MiB,
+compresses on a Tokio worker, adds `Vary: Accept-Encoding`, and drops the
+original `ETag` and `Content-Length` before Hyper writes the encoded
 representation. It also compresses streaming channel and producer responses
 incrementally, with one input fragment and two output fragments queued at a
 time. Generated producers continue to run on their owning Zirk task; the codec
-runs on Tokio workers. A request without `Accept-Encoding` gets the response
-uncompressed, and so does a buffered response under 512 bytes unless the client
-forbids identity. The codec applies a cumulative two-second CPU budget per
-body, excluding async waits. It returns an empty 406 response when identity
-is forbidden and no supported coding is acceptable. The server incrementally
-decodes stacked `Content-Encoding` layers on incoming requests before
-dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
-expanded, ratio, time and queue bounds; receiving and decoding a request body
-share one 60-second deadline.
+runs on Tokio workers. It does not encode with `br`, which costs about a
+hundred times the work of `gzip` for responses a sixth smaller; a client that
+accepts only `br` gets the response uncompressed. A request without
+`Accept-Encoding` gets the response uncompressed, and so does a buffered
+response under 512 bytes unless the client forbids identity. The codec applies
+a cumulative two-second CPU budget per body, excluding async waits. It returns
+an empty 406 response when identity is forbidden and no supported coding is
+acceptable. The server incrementally decodes stacked `Content-Encoding` layers
+on incoming requests before dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3,
+with the same compressed, expanded, ratio, time and queue bounds; receiving and
+decoding a request body share one 60-second deadline.
 Invalid or truncated coding data fails with a typed protocol error, and a server
 answers `400` to it, or `415` to a coding it does not know; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
@@ -1966,7 +1969,7 @@ fn main(): Void {
 | `max_body_bytes` | 16777216 (16 MiB) | 0 to 16777216 |
 | `max_multipart_parts` | 256 | 1 to 256 |
 | `handler_timeout_ms` | 30000 (30 s) | 1 to 3600000 (1 h) |
-| `max_body_memory_bytes` | 268435456 (256 MiB), or a quarter of the memory of the container when that is less | 1048576 to 1099511627776 (1 TiB) |
+| `max_body_memory_bytes` | 268435456 (256 MiB), or an eighth of the memory of the container when that is less | 1048576 to 1099511627776 (1 TiB) |
 
 A value outside its range gives `HTTPError.InvalidArgument` from `create`, so
 it is reported before anything listens.

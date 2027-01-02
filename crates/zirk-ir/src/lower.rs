@@ -1783,6 +1783,11 @@ fn lower_everything(
             return_type: IrType::Boolean,
         },
         ExternFn {
+            name: "zirk_rt_zoned_datetime_to_string".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::String,
+        },
+        ExternFn {
             name: "zirk_rt_zoned_datetime_abbreviation".to_string(),
             params: vec![IrType::String],
             return_type: IrType::String,
@@ -13546,6 +13551,35 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(held), ty, span)
     }
 
+    /// An operation that the runtime tells apart by its number.
+    fn lower_network_operation(
+        &mut self,
+        entry: NetworkEntry,
+        e: &ast::CallExpr,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let IrType::Enum(enum_id) = returns else {
+            unreachable!("network operations return a typed Result enum")
+        };
+        let op = self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+        let handle = self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+        let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+        let data = self.lower_expr(&e.args[3].value);
+        self.emit(
+            InstKind::NetworkOperation {
+                entry,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
+            },
+            returns,
+            span,
+        )
+    }
+
     fn compare_length(&mut self, found: SlotId, op: BinaryOp, length: u32, span: Span) -> Operand {
         let index_ty = IrType::Int(IntWidth::U64);
         let left = self.emit(InstKind::Load(found), index_ty, span);
@@ -15039,36 +15073,18 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
-                        binding @ ("std.net.operation"
-                        | "std.net.dns_operation"
-                        | "std.net.tls_configuration_operation") => {
-                            let IrType::Enum(enum_id) = returns else {
-                                unreachable!("network operations return a typed Result enum")
-                            };
-                            let op =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
-                            let handle =
-                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
-                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
-                            let data = self.lower_expr(&e.args[3].value);
-                            self.emit(
-                                InstKind::NetworkOperation {
-                                    entry: match binding {
-                                        "std.net.dns_operation" => NetworkEntry::Dns,
-                                        "std.net.tls_configuration_operation" => {
-                                            NetworkEntry::TlsConfiguration
-                                        }
-                                        _ => NetworkEntry::General,
-                                    },
-                                    op,
-                                    handle,
-                                    text,
-                                    data,
-                                    enum_id,
-                                },
-                                returns,
-                                span,
-                            )
+                        "std.net.operation" => {
+                            self.lower_network_operation(NetworkEntry::Addresses, e, returns, span)
+                        }
+                        "std.net.dns_operation" => {
+                            self.lower_network_operation(NetworkEntry::Dns, e, returns, span)
+                        }
+                        "std.net.tls_operation" => {
+                            self.lower_network_operation(NetworkEntry::Tls, e, returns, span)
+                        }
+                        "std.net.tls_configuration_operation" => {
+                            let entry = NetworkEntry::TlsConfiguration;
+                            self.lower_network_operation(entry, e, returns, span)
                         }
                         "std.net.address.parse" => {
                             let IrType::Enum(enum_id) = returns else {
@@ -17136,6 +17152,16 @@ impl<'a> FunctionLowering<'a> {
                             let handle = self.lower_expr(&e.args[0].value);
                             self.emit(InstKind::HttpResponseStreamClose { handle }, returns, span)
                         }
+                        "std.http.cookie_operation" => {
+                            let entry = NetworkEntry::HttpCookies;
+                            self.lower_network_operation(entry, e, returns, span)
+                        }
+                        "std.http.client_operation" => {
+                            self.lower_network_operation(NetworkEntry::HttpClient, e, returns, span)
+                        }
+                        "std.http.server_operation" => {
+                            self.lower_network_operation(NetworkEntry::HttpServer, e, returns, span)
+                        }
                         "std.http.url_normalize" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP URL parsing returns a typed Result enum")
@@ -17153,28 +17179,6 @@ impl<'a> FunctionLowering<'a> {
                                 InstKind::HttpUrlResolve {
                                     base,
                                     reference,
-                                    enum_id,
-                                },
-                                returns,
-                                span,
-                            )
-                        }
-                        "std.http.value_operation" => {
-                            let IrType::Enum(enum_id) = returns else {
-                                unreachable!("HTTP value operations return a typed Result enum")
-                            };
-                            let op =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
-                            let handle =
-                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
-                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
-                            let data = self.lower_expr(&e.args[3].value);
-                            self.emit(
-                                InstKind::HttpValueOperation {
-                                    op,
-                                    handle,
-                                    text,
-                                    data,
                                     enum_id,
                                 },
                                 returns,
@@ -38036,8 +38040,10 @@ impl<'a> FunctionLowering<'a> {
             let value = self.lower_expr_unprojected(value_expr);
             (value, self.type_of_operand(value))
         } else {
+            // The type of the value, and not the one that the expression has
+            // alone: a lookup that finds nothing is a `Result` there.
             let value = self.lower_expr(value_expr);
-            (value, self.type_of(value_expr, value_expr.span()))
+            (value, self.type_of_operand(value))
         };
         let is_null = if matches!(ty, IrType::Nullable(_)) {
             self.emit(InstKind::IsNull(value), IrType::Boolean, span)
@@ -39125,7 +39131,9 @@ impl<'a> FunctionLowering<'a> {
                 )),
                 _ => None,
             },
-            Base::TimeZone if member == "canonical_identifier" => Some(receiver),
+            Base::TimeZone if member == "canonical_identifier" => {
+                Some(self.copy_text(receiver, span))
+            }
             Base::ClassRef(_) if matches!(member, "name" | "package_name") => {
                 let part = self.lower_class_identity_part(receiver, false, span);
                 if member == "name" {
@@ -42607,7 +42615,8 @@ impl<'a> FunctionLowering<'a> {
 
     /// Finds a field projection rooted in a compiler-owned Mutex borrow and
     /// returns the root view slot, the already-resolved inline field path,
-    /// and the type at the end of that path.
+    /// and the type at the end of that path. An object is not inline: its
+    /// fields are read through the reference that the payload holds.
     fn borrowed_view_field_path(&self, expr: &ast::Expr) -> Option<(SlotId, Vec<u32>, IrType)> {
         match expr {
             ast::Expr::Path(path) => {
@@ -42615,18 +42624,15 @@ impl<'a> FunctionLowering<'a> {
                 let IrType::BorrowedView { mutex_type, .. } = self.slot_type(slot) else {
                     return None;
                 };
-                Some((
-                    slot,
-                    Vec::new(),
-                    self.module.mutex_types[mutex_type as usize],
-                ))
+                let payload = self.module.mutex_types[mutex_type as usize];
+                (!matches!(payload, IrType::Object(_))).then_some((slot, Vec::new(), payload))
             }
             ast::Expr::Field(field) => {
                 let (slot, mut path, object_ty) = self.borrowed_view_field_path(&field.object)?;
                 let (index, field_ty) =
                     self.field_position_for_ir_type(object_ty, &field.name.name)?;
                 path.push(index);
-                Some((slot, path, field_ty))
+                (!matches!(field_ty, IrType::Object(_))).then_some((slot, path, field_ty))
             }
             _ => None,
         }
@@ -44104,6 +44110,16 @@ impl<'a> FunctionLowering<'a> {
             zirk_sema::Base::Period => self.emit(
                 InstKind::Call {
                     callee: "zirk_rt_period_to_string".to_string(),
+                    args: vec![operand],
+                },
+                IrType::String,
+                span,
+            ),
+            // Its name, which the value itself also holds.
+            zirk_sema::Base::TimeZone => self.copy_text(operand, span),
+            zirk_sema::Base::ZonedDateTime => self.emit(
+                InstKind::Call {
+                    callee: "zirk_rt_zoned_datetime_to_string".to_string(),
                     args: vec![operand],
                 },
                 IrType::String,

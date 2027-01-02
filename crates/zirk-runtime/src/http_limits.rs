@@ -21,8 +21,9 @@ use crate::http_upload::UploadRoutes;
 
 const MAX_HANDLER_TIMEOUT_MS: u64 = 3_600_000;
 const LEAST_UPLOADS: usize = 16;
-/// Each one may have 1 MiB of its body in memory.
 const MOST_UPLOADS: usize = 256;
+/// What each one may have of its body in memory.
+const UPLOAD_BYTES: usize = 1024 * 1024;
 
 /// What one serving call accepts from a request and gives its handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +66,20 @@ impl Default for ServerLimits {
     }
 }
 
+/// In a container, the uploads may have half of its memory.
+pub(crate) fn uploads_for(handlers: usize, memory: Option<usize>) -> usize {
+    let fitting = memory.map_or(MOST_UPLOADS, |memory| memory / (2 * UPLOAD_BYTES));
+    (handlers / 2)
+        .min(fitting)
+        .clamp(LEAST_UPLOADS, MOST_UPLOADS)
+}
+
 impl ServerLimits {
     /// Half of the handlers may receive uploads, so that slow ones always leave
     /// the other half for the rest of the requests.
     pub(crate) fn sharing(self, handlers: usize) -> Self {
         Self {
-            uploads_at_once: (handlers / 2).clamp(LEAST_UPLOADS, MOST_UPLOADS),
+            uploads_at_once: uploads_for(handlers, crate::machine_memory::bytes()),
             ..self
         }
     }

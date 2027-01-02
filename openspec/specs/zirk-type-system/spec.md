@@ -380,6 +380,10 @@ The checker SHALL require both operands of `??` to share a common type, producin
 - **WHEN** both operands of `??` are nullable
 - **THEN** the result remains nullable
 
+#### Scenario: The fallback takes the type of the value it replaces
+- **WHEN** the right operand of `??` is a literal or a construction with no type of its own, such as `names ?? []` with `names: List<String>?`
+- **THEN** it takes the type of the left operand without `null`
+
 #### Scenario: `??` over a non-nullable left operand
 - **WHEN** `??` is used over an expression of a non-nullable type
 - **THEN** a diagnostic indicating that the operator is unnecessary is emitted

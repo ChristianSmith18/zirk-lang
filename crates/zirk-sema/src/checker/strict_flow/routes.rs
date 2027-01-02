@@ -120,7 +120,7 @@ const PURE_CALLS: &[&str] = &[
 const PURE_OPERATIONS: &[(&str, &[u64])] = &[
     // Leaving the files of the request where they are. Only a request that the
     // program receives by parts has any, so on another thread it does nothing.
-    ("std.http.value_operation", &[31]),
+    ("std.http.server_operation", &[31]),
     // The number of a new resolver, the text of a record, and reading settings.
     ("std.net.dns_operation", &[90, 92, 93]),
 ];

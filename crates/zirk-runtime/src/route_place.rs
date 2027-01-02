@@ -24,6 +24,9 @@ const ROUTES: usize = 1024;
 const EVERY: u32 = 32;
 /// Nanoseconds that a route usually takes from which it is handed over.
 const LONG: u64 = 50_000;
+/// The same where a request is answered by the thread that received it. Several
+/// do it at once, so a route that takes less delays only some connections.
+const LONG_AWAY: u64 = 4 * LONG;
 /// From which it is handed over even while no other connection is open.
 const VERY_LONG: u64 = 1_000_000;
 
@@ -61,13 +64,13 @@ impl Route {
             && (connections > 1 || self.usual.load(Ordering::Relaxed) >= VERY_LONG)
     }
 
-    fn took(&self, nanoseconds: u64) {
+    fn took(&self, nanoseconds: u64, long: u64) {
         let usual = usual_after(self.usual.load(Ordering::Relaxed), nanoseconds);
         self.usual.store(usual, Ordering::Relaxed);
         let before = self.is_long.load(Ordering::Relaxed);
         // The same function takes longer on a thread that shares the memory
         // with others, so it has to become clearly shorter to come back.
-        let now = usual >= if before { LONG / 2 } else { LONG };
+        let now = usual >= if before { long / 2 } else { long };
         if now != before {
             self.is_long.store(now, Ordering::Relaxed);
         }
@@ -170,7 +173,12 @@ pub extern "C" fn zirk_rt_route_ended(route: u64, started: u64) {
             .ok()
             .and_then(|route| FOLLOWED.get(route))
     {
-        route.took(now().saturating_sub(started));
+        let long = if crate::http_here::is_away() {
+            LONG_AWAY
+        } else {
+            LONG
+        };
+        route.took(now().saturating_sub(started), long);
     }
 }
 
@@ -214,7 +222,7 @@ mod tests {
     #[test]
     fn a_short_route_is_timed_now_and_then() {
         let route = route();
-        route.took(4_000);
+        route.took(4_000, LONG);
         let timed = (0..EVERY * 4).filter(|_| route.is_timed()).count();
         assert_eq!(timed, 4);
         assert!(!route.is_long.load(Ordering::Relaxed));
@@ -223,10 +231,10 @@ mod tests {
     #[test]
     fn a_route_that_becomes_long_is_noticed_within_a_few_requests() {
         let route = route();
-        route.took(4_000);
+        route.took(4_000, LONG);
         let requests = (1..)
             .find(|_| {
-                route.took(200_000);
+                route.took(200_000, LONG);
                 route.is_long.load(Ordering::Relaxed)
             })
             .unwrap();
@@ -236,33 +244,42 @@ mod tests {
     #[test]
     fn one_interrupted_request_does_not_make_a_route_long() {
         let route = route();
-        route.took(4_000);
-        route.took(80_000_000);
+        route.took(4_000, LONG);
+        route.took(80_000_000, LONG);
         assert!(!route.is_long.load(Ordering::Relaxed));
     }
 
     #[test]
     fn a_long_route_comes_back_only_when_it_is_clearly_shorter() {
         let route = route();
-        route.took(LONG);
+        route.took(LONG, LONG);
         for _ in 0..100 {
-            route.took(LONG * 3 / 4);
+            route.took(LONG * 3 / 4, LONG);
         }
         assert!(route.is_long.load(Ordering::Relaxed));
         for _ in 0..100 {
-            route.took(LONG / 4);
+            route.took(LONG / 4, LONG);
         }
         assert!(!route.is_long.load(Ordering::Relaxed));
     }
 
     #[test]
+    fn a_thread_that_receives_keeps_a_route_that_is_not_very_short() {
+        let route = route();
+        route.took(LONG * 2, LONG_AWAY);
+        assert!(!route.is_long.load(Ordering::Relaxed));
+        route.took(LONG_AWAY * 4, LONG_AWAY);
+        assert!(route.is_long.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_single_connection_hands_over_only_what_takes_very_long() {
         let route = route();
-        route.took(LONG * 2);
+        route.took(LONG * 2, LONG);
         assert!(!route.is_worth_handing_over(2, 1));
         assert!(route.is_worth_handing_over(2, 2));
         for _ in 0..100 {
-            route.took(VERY_LONG);
+            route.took(VERY_LONG, LONG);
         }
         assert!(route.is_worth_handing_over(2, 1));
     }
@@ -270,7 +287,7 @@ mod tests {
     #[test]
     fn one_processor_never_hands_over() {
         let route = route();
-        route.took(VERY_LONG * 10);
+        route.took(VERY_LONG * 10, LONG);
         assert!(!route.is_worth_handing_over(1, 100));
         assert!(route.is_worth_handing_over(2, 100));
     }
@@ -278,7 +295,7 @@ mod tests {
     #[test]
     fn a_short_route_is_never_handed_over() {
         let route = route();
-        route.took(LONG / 2);
+        route.took(LONG / 2, LONG);
         assert!(!route.is_worth_handing_over(64, 100));
     }
 

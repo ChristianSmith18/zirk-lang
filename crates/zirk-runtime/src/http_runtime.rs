@@ -18,7 +18,7 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use async_compression::tokio::bufread::{
-    BrotliDecoder, BrotliEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder,
+    BrotliDecoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -1247,6 +1247,11 @@ fn decode_buffered_http3_response(
 /// Bodies shorter than this are not worth encoding.
 const MINIMUM_COMPRESSIBLE_BODY_BYTES: usize = 512;
 
+/// What a server may encode a response with. Brotli is only read: it makes a
+/// response a sixth smaller for a hundred times the work of gzip, and its
+/// encoder weighs more than the rest of a small server.
+const RESPONSE_CODINGS: [ContentCoding; 2] = [ContentCoding::Gzip, ContentCoding::Deflate];
+
 /// Whether a response is a whole body that neither side wants encoded, which
 /// [`prepare_server_response`] would leave as it is.
 fn is_sent_as_it_is(response: &HttpResponseValues, accepted: &AcceptEncoding) -> bool {
@@ -1254,13 +1259,7 @@ fn is_sent_as_it_is(response: &HttpResponseValues, accepted: &AcceptEncoding) ->
         && response.body_producer.is_none()
         && response.body.len() <= MAX_HTTP_BUFFERED_BODY_BYTES
         && accepted.quality(ContentCoding::Identity) > 0
-        && accepted
-            .negotiate(&[
-                ContentCoding::Brotli,
-                ContentCoding::Gzip,
-                ContentCoding::Deflate,
-            ])
-            .is_none()
+        && accepted.negotiate(&RESPONSE_CODINGS).is_none()
         && response.headers.get("content-encoding").is_none()
 }
 
@@ -1334,11 +1333,7 @@ async fn prepare_server_response(
         return Ok(response);
     }
 
-    let coding = accepted.negotiate(&[
-        ContentCoding::Brotli,
-        ContentCoding::Gzip,
-        ContentCoding::Deflate,
-    ]);
+    let coding = accepted.negotiate(&RESPONSE_CODINGS);
     if response.body_producer.is_none()
         && let Some(body_stream) = response.body_stream.take()
     {
@@ -1443,10 +1438,11 @@ async fn encode_response_body(
         let input =
             tokio::io::BufReader::with_capacity(8 * 1024, std::io::Cursor::new(body.as_slice()));
         let mut encoder: Pin<Box<dyn AsyncRead + Send + '_>> = match coding {
-            ContentCoding::Brotli => Box::pin(BrotliEncoder::new(input)),
             ContentCoding::Gzip => Box::pin(GzipEncoder::new(input)),
             ContentCoding::Deflate => Box::pin(ZlibEncoder::new(input)),
-            ContentCoding::Identity => return Err(HttpRuntimeError::InvalidRequest),
+            ContentCoding::Brotli | ContentCoding::Identity => {
+                return Err(HttpRuntimeError::InvalidRequest);
+            }
         };
         let mut encoded = Vec::new();
         let mut chunk = vec![0; 64 * 1024];
@@ -1525,10 +1521,9 @@ fn spawn_http_response_encoder(
     tokio::spawn(async move {
         let input = tokio::io::BufReader::with_capacity(8 * 1024, reader);
         let mut encoder: Pin<Box<dyn AsyncRead + Send>> = match coding {
-            ContentCoding::Brotli => Box::pin(BrotliEncoder::new(input)),
             ContentCoding::Gzip => Box::pin(GzipEncoder::new(input)),
             ContentCoding::Deflate => Box::pin(ZlibEncoder::new(input)),
-            ContentCoding::Identity => return,
+            ContentCoding::Brotli | ContentCoding::Identity => return,
         };
         let mut chunk = vec![0; 64 * 1024];
         let mut codec_cpu_time = Duration::ZERO;
@@ -2937,12 +2932,55 @@ pub struct HttpClientPool {
     http3_connections: HashMap<String, (Arc<crate::http3_transport::Http3ClientSession>, u64)>,
     #[cfg(feature = "http3")]
     http3_unavailable_until: HashMap<String, Instant>,
-    cookies: Option<SharedCookieJar>,
+    cookies: Option<Arc<Mutex<dyn CookieStore>>>,
     identity: Option<PoolIdentity>,
 }
 
 /// A cookie jar a client shares with the caller that owns it.
 pub(crate) type SharedCookieJar = Arc<Mutex<CookieJar>>;
+
+/// What a client asks of its cookies. Only what gives it a jar names the type,
+/// so a client without cookies does not carry the list of public suffixes.
+trait CookieStore: Send {
+    fn header_for(
+        &mut self,
+        request: &HttpRequestValues,
+        now: SystemTime,
+    ) -> Option<zirk_runtime_core::http_cookie::CookieHeader>;
+    fn store(&mut self, url: &zirk_runtime_core::http_values::Url, field: &[u8], now: SystemTime);
+    fn clear(&mut self);
+    #[cfg(test)]
+    fn is_empty(&self) -> bool;
+}
+
+impl CookieStore for CookieJar {
+    fn header_for(
+        &mut self,
+        request: &HttpRequestValues,
+        now: SystemTime,
+    ) -> Option<zirk_runtime_core::http_cookie::CookieHeader> {
+        self.cookie_header(
+            &request.url,
+            Some(&request.url),
+            false,
+            request.method.is_safe(),
+            now,
+        )
+    }
+
+    fn store(&mut self, url: &zirk_runtime_core::http_values::Url, field: &[u8], now: SystemTime) {
+        let _ = self.store_set_cookie(url, field, now);
+    }
+
+    fn clear(&mut self) {
+        self.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+}
 
 /// A client certificate and the only origins that may receive it. Both
 /// configurations keep the pool's server verification and use their own
@@ -3204,13 +3242,7 @@ impl HttpClientPool {
         let header = jar
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cookie_header(
-                &request.url,
-                Some(&request.url),
-                false,
-                request.method.is_safe(),
-                now,
-            );
+            .header_for(request, now);
         if let Some(header) = header {
             request
                 .headers
@@ -3887,7 +3919,7 @@ impl HttpClientPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for value in headers.get_all("set-cookie").into_iter().flatten() {
-            let _ = jar.store_set_cookie(request_url, value.as_bytes(), now);
+            jar.store(request_url, value.as_bytes(), now);
         }
     }
 }
@@ -3927,7 +3959,24 @@ fn response_connection_closes(headers: &Headers) -> bool {
 #[allow(dead_code)] // Internal server adapter until compiler-owned bindings land.
 pub(crate) enum HttpServerIo {
     Plain(crate::network_future::MovingStream),
-    Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
+    Tls(Box<dyn SecureIo>),
+}
+
+/// A secure connection of a server. Only what accepts one names its type, so a
+/// server without certificates does not carry TLS.
+pub(crate) trait SecureIo: AsyncRead + AsyncWrite + Send + Sync + Unpin {
+    fn client(&self) -> io::Result<std::net::SocketAddr>;
+    fn negotiated_http2(&self) -> bool;
+}
+
+impl SecureIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn client(&self) -> io::Result<std::net::SocketAddr> {
+        self.get_ref().0.peer_addr()
+    }
+
+    fn negotiated_http2(&self) -> bool {
+        self.get_ref().1.alpn_protocol() == Some(b"h2".as_slice())
+    }
 }
 
 impl HttpServerIo {
@@ -3935,18 +3984,14 @@ impl HttpServerIo {
     pub(crate) fn client(&self) -> Option<std::net::IpAddr> {
         let address = match self {
             Self::Plain(stream) => stream.peer_addr(),
-            Self::Tls(stream) => stream.get_ref().0.peer_addr(),
+            Self::Tls(stream) => stream.client(),
         };
         // An IPv4 client of an IPv6 socket is shown as IPv4.
         address.ok().map(|address| address.ip().to_canonical())
     }
 
     fn negotiated_http2(&self) -> bool {
-        matches!(
-            self,
-            Self::Tls(stream)
-                if stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice())
-        )
+        matches!(self, Self::Tls(stream) if stream.negotiated_http2())
     }
 }
 
@@ -7791,7 +7836,8 @@ pub(crate) fn run_callback_with_deadline<T>(
     let timeout_nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
     let deadline_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_fired = Arc::clone(&deadline_fired);
-    let watchdog = crate::executor::spawn_unjoined(move || {
+    // Without a task to end it in time, the request is not answered.
+    let Some((_, watchdog)) = crate::executor::start_unjoined(move || {
         crate::executor::sleep(timeout_nanos);
         if crate::executor::current_task_cancel_requested() {
             return 0;
@@ -7799,7 +7845,9 @@ pub(crate) fn run_callback_with_deadline<T>(
         watchdog_fired.store(true, std::sync::atomic::Ordering::Release);
         crate::executor::cancel_current(owner);
         0
-    });
+    }) else {
+        return Err(HttpRuntimeError::Timeout);
+    };
     let _watchdog_guard = ServerHandlerWatchdog(watchdog);
 
     let started = std::time::Instant::now();
@@ -8262,7 +8310,6 @@ fn to_hyper_response_keeping(
         .and(response.headers.get("content-encoding"))
         .and_then(|value| value.to_str().ok())
         .and_then(|coding| match coding.to_ascii_lowercase().as_str() {
-            "br" => Some(ContentCoding::Brotli),
             "gzip" => Some(ContentCoding::Gzip),
             "deflate" => Some(ContentCoding::Deflate),
             _ => None,
@@ -8317,7 +8364,6 @@ fn attach_http_response_producer(
         .get("content-encoding")
         .and_then(|value| value.to_str().ok())
         .and_then(|coding| match coding.trim().to_ascii_lowercase().as_str() {
-            "br" => Some(ContentCoding::Brotli),
             "gzip" => Some(ContentCoding::Gzip),
             "deflate" => Some(ContentCoding::Deflate),
             _ => None,
@@ -10338,9 +10384,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let brotli =
-                block_on_current(encode_response_body(Arc::new(gzip), ContentCoding::Brotli))
-                    .unwrap()
-                    .unwrap();
+                block_on_current(async move { coding_tests::brotli(&gzip).await }).unwrap();
             let mut headers = Headers::new();
             headers.insert("content-encoding", b"gzip, br").unwrap();
             headers
@@ -10617,7 +10661,10 @@ mod tests {
             for (accept, coding) in [
                 (None, None),
                 (Some("identity"), None),
-                (Some("br"), Some("br")),
+                (Some("gzip"), Some("gzip")),
+                // The client that reads Brotli alone gets a body without it.
+                (Some("br"), None),
+                (Some("br, gzip;q=0.5"), Some("gzip")),
             ] {
                 let mut request = Headers::new();
                 if let Some(accept) = accept {

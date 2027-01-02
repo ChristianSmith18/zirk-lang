@@ -94,6 +94,10 @@ impl std::hash::Hasher for AddressHasher {
     fn write_usize(&mut self, value: usize) {
         self.0 = value as u64;
     }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
 }
 
 #[path = "blocks.rs"]
@@ -389,12 +393,40 @@ pub struct UnionRoot {
     pub present: *const u8,
 }
 
+/// Most objects that one part of the global roots retains.
 const MAX_GLOBAL_ROOTS: usize = 4_096;
-static NEXT_GLOBAL_ROOT: AtomicU64 = AtomicU64::new(1);
-static GLOBAL_ROOTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 
-fn global_roots() -> &'static Mutex<HashMap<u64, usize>> {
-    GLOBAL_ROOTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Parts of the global roots. Creating a text or a value takes and releases
+/// some of them, so threads that answer requests would meet at a single lock.
+const ROOT_PARTS: usize = 32;
+
+/// Some of the global roots, on cache lines that no other part has.
+#[derive(Default)]
+#[repr(align(128))]
+struct RootPart(Mutex<Roots>);
+
+#[derive(Default)]
+struct Roots {
+    /// How many it has given, so that no handle returns.
+    given: u64,
+    kept: HashMap<u64, usize, std::hash::BuildHasherDefault<AddressHasher>>,
+}
+
+static GLOBAL_ROOTS: std::sync::LazyLock<[RootPart; ROOT_PARTS]> =
+    std::sync::LazyLock::new(Default::default);
+
+fn lock_roots(part: &RootPart) -> std::sync::MutexGuard<'_, Roots> {
+    (part.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The part where this thread adds its roots.
+fn own_root_part() -> usize {
+    static THREADS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static PART: usize = THREADS.fetch_add(1, Ordering::Relaxed) % ROOT_PARTS;
+    }
+    // A thread that is ending has no part of its own any more.
+    PART.try_with(|part| *part).unwrap_or(0)
 }
 
 /// Retains a managed object independently of the current generated stack
@@ -408,28 +440,23 @@ pub unsafe extern "C" fn zirk_rt_global_root_add(value: *mut c_void) -> u64 {
     if value.is_null() {
         return 0;
     }
-    let mut roots = global_roots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if roots.len() >= MAX_GLOBAL_ROOTS {
+    let part = own_root_part();
+    let mut roots = lock_roots(&GLOBAL_ROOTS[part]);
+    if roots.kept.len() >= MAX_GLOBAL_ROOTS {
         return 0;
     }
-    let handle = NEXT_GLOBAL_ROOT.fetch_add(1, Ordering::Relaxed);
-    if handle == 0 {
-        return 0;
-    }
-    roots.insert(handle, value as usize);
+    roots.given += 1;
+    // Any thread may release it, so it says where it is. Never zero.
+    let handle = roots.given * ROOT_PARTS as u64 + part as u64;
+    roots.kept.insert(handle, value as usize);
     handle
 }
 
 /// Releases a root previously registered with [`zirk_rt_global_root_add`].
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_global_root_remove(handle: u64) -> bool {
-    global_roots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&handle)
-        .is_some()
+    let part = (handle % ROOT_PARTS as u64) as usize;
+    (lock_roots(&GLOBAL_ROOTS[part]).kept.remove(&handle)).is_some()
 }
 
 thread_local! {
@@ -757,9 +784,17 @@ const MAX_EXTRA_HEADROOM: usize = 64 << 20;
 /// newly allocated bytes, and never below the configured minimum. A small heap,
 /// which collects often for little memory, gets up to as much again, but never
 /// more than [`MAX_EXTRA_HEADROOM`].
-fn next_threshold(minimum: usize, live: usize) -> usize {
+///
+/// Where the `memory` is known, such as in a container, a heap does not plan to
+/// pass a quarter of it while what it keeps leaves a quarter more to allocate: the
+/// rest is for what is outside the heap.
+fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
     let doubled = live.saturating_mul(2);
-    minimum.max(doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM)))
+    let planned = doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM));
+    let allowed = memory.map_or(usize::MAX, |memory| {
+        (memory / 4).max(live.saturating_add(live / 4))
+    });
+    minimum.max(planned.min(allowed))
 }
 
 /// The floor of the threshold while `mutators` other threads allocate too. Each
@@ -1862,7 +1897,8 @@ fn collect_with(walk_mutator_chains: bool) {
         heap.live_bytes = sweep(&mut heap.space);
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
-            heap.threshold = next_threshold(minimum, heap.live_bytes);
+            heap.threshold =
+                next_threshold(minimum, heap.live_bytes, crate::machine_memory::bytes());
         }
         heap.space
             .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
@@ -1888,11 +1924,8 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
     // Long-lived native callbacks have no live generated stack activation to
     // own their captures. Their explicit handles are bounded and removed by
     // the runtime when the callback completes or is canceled.
-    {
-        let roots = global_roots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for value in roots.values() {
+    for part in GLOBAL_ROOTS.iter() {
+        for value in lock_roots(part).kept.values() {
             enqueue(*value as *mut c_void);
         }
     }
@@ -2294,10 +2327,9 @@ pub(crate) mod test_support {
     pub(crate) fn reset_state_for_tests() {
         BOOTSTRAP_FRAMES.with(|f| f.borrow_mut().clear());
         ACTIVE_FRAMES.set(std::ptr::null_mut());
-        global_roots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        for part in GLOBAL_ROOTS.iter() {
+            lock_roots(part).kept.clear();
+        }
         crate::object::reset_class_properties_for_tests();
         heap_hard_reset();
         reset_threshold();
@@ -3560,8 +3592,15 @@ mod tests {
         assert_eq!(with_heap(|heap| heap.threshold), 4 * live);
         // A large one gets no more than the cap, whatever its size.
         let large = 1 << 30;
-        assert_eq!(next_threshold(16, large), 2 * large + MAX_EXTRA_HEADROOM);
-        assert_eq!(next_threshold(16, usize::MAX), usize::MAX);
+        assert_eq!(
+            next_threshold(16, large, None),
+            2 * large + MAX_EXTRA_HEADROOM
+        );
+        assert_eq!(next_threshold(16, usize::MAX, None), usize::MAX);
+        // In a container it stays under a quarter of the memory, while it can.
+        assert_eq!(next_threshold(16, 1000, Some(100_000)), 4000);
+        assert_eq!(next_threshold(16, 10_000, Some(100_000)), 25_000);
+        assert_eq!(next_threshold(16, 60_000, Some(100_000)), 75_000);
 
         // Once nothing survives, the threshold returns to the minimum.
         zirk_rt_pop_frame();
@@ -3795,6 +3834,29 @@ mod tests {
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
         reset_state_for_tests();
+    }
+
+    #[test]
+    fn any_thread_releases_a_global_root_once() {
+        let _guard = reset_state();
+        let handles: Vec<u64> = (0..4)
+            .map(|_| {
+                // Never followed: no collection runs while it is kept.
+                std::thread::spawn(|| unsafe {
+                    zirk_rt_global_root_add(std::ptr::dangling_mut::<u128>().cast())
+                })
+                .join()
+                .unwrap()
+            })
+            .collect();
+        let different: std::collections::HashSet<_> = handles.iter().collect();
+        assert_eq!(different.len(), handles.len());
+        for handle in handles {
+            assert_ne!(handle, 0);
+            assert!(zirk_rt_global_root_remove(handle));
+            assert!(!zirk_rt_global_root_remove(handle));
+        }
+        assert!(!zirk_rt_global_root_remove(0));
     }
 
     #[test]

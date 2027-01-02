@@ -1,0 +1,25 @@
+refused /items/:id/:part
+refused /items/:other
+/many/r0/7 200 /many/r0/:id 7
+/many/r299/7 200 /many/r299/:id 7
+/many/r300/7 404 not found
+/ 200 / -
+/items 200 /items -
+/items?page=2 200 /items -
+/items/new 200 /items/new -
+/items/%6Eew 200 /items/new -
+/items/9 200 /items/:id 9
+/items/9 200 /items/:id 9
+/items/9 405 method not allowed
+/items/9%2F8 404 not found
+/items/9/last 200 /:kind/:id/last 9
+/boxes/9/last 200 /:kind/:id/last 9
+/items/9/price 404 not found
+/items/ 404 not found
+/items/9/ 404 not found
+/a%20b/1 200 /a%20b/:id 1
+/coded 200 /%63oded -
+/c%6Fded 200 /%63oded -
+/Items 404 not found
+//items 404 not found
+/none/of/them/at/all 404 not found

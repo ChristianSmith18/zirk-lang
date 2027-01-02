@@ -366,7 +366,7 @@ impl Walk<'_, '_> {
         if !self.follows_places || places.is_empty() {
             return;
         }
-        let guarded = self.guarded.contains(&id);
+        let guarded = self.guarded.contains_key(&id);
         if !guarded {
             let accesses = self.flow.accesses.entry(self.body).or_default();
             accesses.add(places);

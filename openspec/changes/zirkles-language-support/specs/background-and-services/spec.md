@@ -53,7 +53,7 @@ actually exit. The runtime SHALL NOT claim to forcibly terminate native work.
 - **THEN** its admission slot can be reused by a later background job
 
 #### Scenario: executor task quota and background quota remain distinguishable
-- **WHEN** a detach call is rejected because the executor's 16,384 active-task quota is full before the 256-job background quota is full
+- **WHEN** a detach call is rejected because the executor's 24,576 active-task quota is full before the 256-job background quota is full
 - **THEN** the call throws `TaskCapacityError`, preserving the distinct resource cause
 
 #### Scenario: shutdown deadline reports unfinished work
@@ -92,7 +92,7 @@ Each service SHALL depend on all previously registered required services, so
 registration order is also startup dependency order. At most 64 source-level
 services SHALL be registered per application. The runtime SHALL throw
 `ServiceCapacityError` when that quota is full, `TaskCapacityError` when the
-shared 16,384 active-task quota prevents admission, and `ServiceLifecycleError`
+shared 24,576 active-task quota prevents admission, and `ServiceLifecycleError`
 when registration occurs after draining begins.
 
 The service SHALL call `context.ready()` after its required startup work
