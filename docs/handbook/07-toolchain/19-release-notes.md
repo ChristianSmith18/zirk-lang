@@ -177,6 +177,8 @@ Commands and permissions:
   type of their own.
 - `ZonedDateTime` and `TimeZone` have a text:
   `2024-07-01T08:00:00-04:00[America/New_York]`.
+- `zirk publish` signs with a key made by `openssl genpkey -algorithm ed25519`,
+  in PEM or DER and without a passphrase.
 - The pipe operator: `value |> step(argument)`.
 - `Ok()` builds and matches a `Result` whose success is `Void`.
 - `value as Shape` takes a class value up to a contract it implements, and a
