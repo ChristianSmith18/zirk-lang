@@ -330,14 +330,16 @@ impl RequestDispatch {
     }
 }
 
-/// A request read from a connection, on its way to the handler.
-type ReceivedRequest = (
+/// A request read from a connection, on its way to the handler. In a box,
+/// because a channel of any capacity reserves 32 places from the start, and
+/// every open connection has one.
+type ReceivedRequest = Box<(
     HttpRequestValues,
     AcceptEncoding,
     tokio::sync::oneshot::Sender<HttpResponseValues>,
     Arc<RequestTaskCancellation>,
     Arc<std::sync::atomic::AtomicBool>,
-);
+)>;
 
 /// How long the task that answers a connection waits for another request
 /// before it gives its stack back.
@@ -371,7 +373,8 @@ where
             .try_lock()
             .expect("the serving task waits for this one");
         let mut next = Some(first);
-        while let Some((request, accepted, response_tx, cancellation, expired)) = next {
+        while let Some(received) = next {
+            let (request, accepted, response_tx, cancellation, expired) = *received;
             let handler = next_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)();
@@ -7082,13 +7085,14 @@ fn serve_http2_many_offloaded(
                     let request_cancellation = Arc::new(RequestTaskCancellation::default());
                     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     if request_tx
-                        .send((
+                        // In a box, as a `ReceivedRequest` is.
+                        .send(Box::new((
                             request,
                             response_tx,
                             Arc::clone(&request_cancellation),
                             Arc::clone(&expired),
                             (place, room.held.take()),
-                        ))
+                        )))
                         .await
                         .is_err()
                     {
@@ -7207,9 +7211,10 @@ fn serve_http2_many_offloaded(
 
     let mut active_tasks = ServerHandlerTasks::default();
     let handler_failure = Arc::new(std::sync::Mutex::new(None));
-    while let Some((request, response_tx, cancellation, expired, places)) =
+    while let Some(received) =
         crate::network_future::block_on_current(request_rx.recv()).map_err(map_network_future)?
     {
+        let (request, response_tx, cancellation, expired, places) = *received;
         active_tasks.make_room(most_streams as usize)?;
         let handler = handler.clone();
         let task_failure = Arc::clone(&handler_failure);
@@ -7604,11 +7609,14 @@ where
         let in_flight = kept.as_ref().map(|kept| kept.arrive());
         // Until the request has been answered.
         let mut memory = BodyRoom::new(kept.as_ref().map(|kept| kept.bodies()));
-        async move {
+        // In a box of its own: the protocol keeps room for this future for as
+        // long as the connection lives, and most of them have nothing to do.
+        Box::pin(async move {
             let parsed = if oversized.load(std::sync::atomic::Ordering::Acquire) {
                 Err(HttpRuntimeError::HeadersTooLarge)
             } else {
-                parse_incoming_request(
+                // Not kept while the program makes the answer.
+                Box::pin(parse_incoming_request(
                     request,
                     secure,
                     timeouts.response_idle,
@@ -7617,7 +7625,7 @@ where
                     &server,
                     None,
                     &mut memory,
-                )
+                ))
                 .await
             };
             let (request, accepted) = match parsed {
@@ -7640,7 +7648,7 @@ where
                     Some(here) => match here.answer(request, limits.handler_timeout).await {
                         Err(request) => request,
                         Ok(response) => {
-                            let response = encoded_response(response, &accepted).await;
+                            let response = Box::pin(encoded_response(response, &accepted)).await;
                             let keep = !refused && kept.is_some_and(|kept| kept.admit_another());
                             return Ok(to_hyper_response_keeping(response, keep).map(|body| {
                                 crate::http_reuse::KeptBody::new(body, in_flight).boxed_unsync()
@@ -7652,13 +7660,13 @@ where
             let cancellation = Arc::new(RequestTaskCancellation::default());
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             if request_tx
-                .send((
+                .send(Box::new((
                     request,
                     accepted,
                     response_tx,
                     Arc::clone(&cancellation),
                     Arc::clone(&expired),
-                ))
+                )))
                 .await
                 .is_err()
             {
@@ -7687,7 +7695,7 @@ where
                 && kept.is_some_and(|kept| kept.admit_another());
             Ok(to_hyper_response_keeping(response, keep)
                 .map(|body| crate::http_reuse::KeptBody::new(body, in_flight).boxed_unsync()))
-        }
+        })
     });
     let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -7772,9 +7780,7 @@ where
     // The longest a connection may take to hand over a request or to refuse
     // one: its headers, its body, and the refusal.
     let deadline = timeouts.response_headers + transfer_timeout + transfer_timeout;
-    let Some((request, accepted, response_tx, cancellation, expired)) =
-        within_limit(deadline, request_rx.recv())?
-    else {
+    let Some(received) = within_limit(deadline, request_rx.recv())? else {
         let result = within_limit(transfer_timeout, connection_task)?
             .map_err(|_| HttpRuntimeError::Protocol);
         if rejected.load(std::sync::atomic::Ordering::Acquire) {
@@ -7783,6 +7789,7 @@ where
         return result?;
     };
 
+    let (request, accepted, response_tx, cancellation, expired) = *received;
     let handled = RequestDispatch {
         limits,
         cancellation,
