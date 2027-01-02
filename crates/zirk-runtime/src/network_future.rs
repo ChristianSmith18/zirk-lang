@@ -1229,13 +1229,60 @@ pub(crate) mod answer_time {
     const LOOKED_AT: u64 = 1_024;
     const TOGETHER: u64 = 128;
 
-    static IS_LITTLE: AtomicBool = AtomicBool::new(false);
+    static IS_LITTLE: AtomicBool = AtomicBool::new(true);
     static TOOK: AtomicU64 = AtomicU64::new(0);
     static ANSWERS: AtomicU64 = AtomicU64::new(0);
-    static CHANGES_HERE: Mutex<Changes> = Mutex::new(Changes {
-        last: None,
-        hold: HOLD,
-    });
+    static FEWER: Mutex<Fewer> = Mutex::new(Fewer::NEW);
+
+    /// Whether the reactors answer little, decided only from what they take
+    /// while they are the fewer.
+    ///
+    /// With one more, the same answers take anything from as much to twice as
+    /// much, so a short one looks long and it would never go back. Instead, it
+    /// goes back by itself after a while and looks again, each time later.
+    pub(super) struct Fewer {
+        pub(super) little: bool,
+        since: Option<Instant>,
+        hold: u64,
+        /// The answers of before the change are still in the next look.
+        mixed: bool,
+    }
+
+    impl Fewer {
+        pub(super) const NEW: Self = Self {
+            little: true,
+            since: None,
+            hold: HOLD,
+            mixed: false,
+        };
+
+        /// Notes the nanoseconds of the last answers. Returns whether it
+        /// changed.
+        pub(super) fn look(&mut self, average: u64, now: Instant) -> bool {
+            if std::mem::take(&mut self.mixed) {
+                return false;
+            }
+            let held = self.since.is_none_or(|since| {
+                u64::try_from((now - since).as_nanos()).unwrap_or(u64::MAX) >= self.hold
+            });
+            if self.little && average < LITTLE {
+                if held {
+                    self.hold = HOLD;
+                }
+                return false;
+            }
+            if !self.little {
+                if !held {
+                    return false;
+                }
+                self.hold = (self.hold * 2).min(LONGEST_HOLD);
+            }
+            self.little = !self.little;
+            self.since = Some(now);
+            self.mixed = true;
+            true
+        }
+    }
 
     pub(super) fn is_little() -> bool {
         IS_LITTLE.load(Ordering::Relaxed)
@@ -1263,14 +1310,12 @@ pub(crate) mod answer_time {
         // Another thread may do the same now. What it takes is missing here,
         // and the next look corrects it.
         let answers = ANSWERS.swap(0, Ordering::Relaxed).max(1);
-        let now = TOOK.swap(0, Ordering::Relaxed) / answers < LITTLE;
-        if now != is_little()
-            && CHANGES_HERE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .allows(Instant::now())
-        {
-            IS_LITTLE.store(now, Ordering::Relaxed);
+        let average = TOOK.swap(0, Ordering::Relaxed) / answers;
+        let mut fewer = FEWER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fewer.look(average, Instant::now()) {
+            IS_LITTLE.store(fewer.little, Ordering::Relaxed);
             // It stays odd or even, and every connection chooses again.
             SHARING.fetch_add(2, Ordering::AcqRel);
         }
@@ -1720,6 +1765,38 @@ mod tests {
         assert!(slower >= LONG, "{slower}");
         let quick_again = (0..40).fold(slower, |usual, _| usual_after(usual, 400));
         assert!(quick_again < LONG, "{quick_again}");
+    }
+
+    #[test]
+    fn only_what_the_fewer_reactors_take_decides_their_number() {
+        use answer_time::{Fewer, HOLD, LITTLE};
+        let start = std::time::Instant::now();
+        let at = |nanoseconds| start + std::time::Duration::from_nanos(nanoseconds);
+        let mut fewer = Fewer::NEW;
+        assert!(!fewer.look(LITTLE - 1, at(0)));
+        assert!(fewer.look(LITTLE, at(1)) && !fewer.little);
+        // With one more, neither a short nor a long time says anything.
+        assert!(!fewer.look(1, at(2)));
+        assert!(!fewer.look(1, at(3)));
+        assert!(!fewer.look(LITTLE * 2, at(4)));
+        // After a while it goes back to look, and what was mixed is left out.
+        let back = 1 + HOLD;
+        assert!(fewer.look(LITTLE * 2, at(back)) && fewer.little);
+        assert!(!fewer.look(LITTLE * 2, at(back + 1)));
+        // Still long: the next time comes later.
+        assert!(fewer.look(LITTLE, at(back + 2)) && !fewer.little);
+        assert!(!fewer.look(1, at(back + 3)));
+        assert!(!fewer.look(1, at(back + 2 + HOLD)));
+        let again = back + 2 + HOLD * 2;
+        assert!(fewer.look(LITTLE * 2, at(again)) && fewer.little);
+        // Short by now, so it stays, and starts over after enough of it.
+        assert!(!fewer.look(1, at(again + 1)));
+        assert!(!fewer.look(1, at(again + 2)));
+        assert!(!fewer.look(1, at(again + HOLD * 4)));
+        let long = again + HOLD * 4 + 1;
+        assert!(fewer.look(LITTLE, at(long)) && !fewer.little);
+        assert!(!fewer.look(1, at(long + 1)));
+        assert!(fewer.look(1, at(long + HOLD)) && fewer.little);
     }
 
     #[test]
