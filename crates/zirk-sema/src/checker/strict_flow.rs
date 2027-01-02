@@ -2055,10 +2055,11 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
-    /// The types of the values that a method of a collection may compare.
+    /// The types of the values that a method of a collection may compare. A
+    /// value that holds others compares those too, so it stands for any class.
     fn compared_by(&self, ty: Type) -> Vec<Type> {
         let checker = self.checker;
-        match ty.base {
+        let held = match ty.base {
             Base::List(id) => vec![checker.list_types[id as usize]],
             Base::Array(id) => vec![checker.array_types[id as usize]],
             Base::Set(id) => vec![checker.set_types[id as usize]],
@@ -2066,8 +2067,22 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let entry = &checker.map_types[id as usize];
                 vec![entry.key, entry.value]
             }
-            _ => vec![ANY],
-        }
+            _ => return vec![ANY],
+        };
+        (held.into_iter())
+            .filter(|&held| !is_plain(held) && held.base != Base::String)
+            .map(|held| match held.base {
+                Base::Class(_)
+                | Base::Instance(_)
+                | Base::Contract(_)
+                | Base::ContractInstance(_)
+                    if !self.methods(held, "_equals").is_empty() =>
+                {
+                    held
+                }
+                _ => ANY,
+            })
+            .collect()
     }
 
     /// Whether no class adopts this contract, so nothing answers its methods.

@@ -126,6 +126,7 @@ class Visit {
 }
 class Kinds { mut names: List<String>; construct(names: List<String>) { this.names = names; } }
 class Notes { mut lines: List<String> = []; add(value: String): Void { this.lines.add(value); } }
+class Loud { mut asked: Int32 = 0; _equals(other: Loud): Boolean { this.asked += 1; return true; } }
 class Tally { static inmut limit: Int32 = 9; }
 class Base { mut level: Int32; construct() { this.level = 0; } }
 class Derived extends Base { construct() { super(); } }
@@ -365,6 +366,23 @@ fn a_list_of_the_request_is_not_the_shared_one_of_its_type() {
     ]
     .concat();
     check("shared_lists", &main);
+}
+
+/// A collection compares its values with the method of their class, however
+/// deep the class is.
+#[test]
+fn what_a_collection_compares_is_judged() {
+    let main = [
+        "    inmut loud = Loud();\n    inmut names: List<String> = [\"a\"];\n    inmut direct: List<Loud> = [loud];\n    inmut pairs: List<Tuple<Int32, Loud>> = [(1, loud)];\n    inmut nested: List<List<Loud>> = [[loud]];\n    inmut either: List<Loud | String> = [loud];\n",
+        &route("/ok-names", "text(names.contains(\"a\").to_string())"),
+        &route("/no-asked", "text(loud.asked.to_string())"),
+        &route("/no-direct", "text(direct.contains(Loud()).to_string())"),
+        &route("/no-pairs", "text(pairs.contains((1, Loud())).to_string())"),
+        &route("/no-nested", "text(nested.contains([Loud()]).to_string())"),
+        &route("/no-either", "text(either.contains(\"a\").to_string())"),
+    ]
+    .concat();
+    check("compares", &main);
 }
 
 #[test]
