@@ -520,9 +520,7 @@ impl FileSigningCredential {
         signing_key_id: &str,
     ) -> Result<SignatureEnvelope, ProjectError> {
         let secret = load_signing_key(&self.path)?;
-        let key_pair = Ed25519KeyPair::from_pkcs8(&secret.0).map_err(|_| {
-            ProjectError("signing credential is not a valid Ed25519 PKCS#8 key".into())
-        })?;
+        let key_pair = signing_key_pair(&secret)?;
         let mut envelope = SignatureEnvelope {
             schema_version: 1,
             registry_identity: registry_identity.to_owned(),
@@ -537,6 +535,38 @@ impl FileSigningCredential {
             base64::engine::general_purpose::STANDARD.encode(key_pair.sign(&message).as_ref());
         Ok(envelope)
     }
+}
+
+const PEM_START: &[u8] = b"-----BEGIN ";
+const PEM_KEY_START: &[u8] = b"-----BEGIN PRIVATE KEY-----";
+const PEM_KEY_END: &[u8] = b"-----END PRIVATE KEY-----";
+
+/// Reads an Ed25519 key in PKCS#8, as DER or as one PEM block. A version 1 key,
+/// which is what `openssl genpkey` writes, has no public key to compare with:
+/// publishing verifies the signature with the trusted public key instead.
+fn signing_key_pair(secret: &SecretBytes) -> Result<Ed25519KeyPair, ProjectError> {
+    let invalid = || ProjectError("signing credential is not a valid Ed25519 PKCS#8 key".into());
+    let text = secret.0.trim_ascii();
+    if !text.starts_with(PEM_START) {
+        return Ed25519KeyPair::from_pkcs8_maybe_unchecked(&secret.0).map_err(|_| invalid());
+    }
+    if text.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        return Err(ProjectError(
+            "signing credential is protected by a passphrase, which `zirk publish` cannot open; use an Ed25519 PKCS#8 key without one".into(),
+        ));
+    }
+    let body = text
+        .strip_prefix(PEM_KEY_START)
+        .and_then(|rest| rest.strip_suffix(PEM_KEY_END))
+        .ok_or_else(invalid)?;
+    // Sized once, so that no copy of the key is left behind by a growing buffer.
+    let mut encoded = SecretBytes(Vec::with_capacity(body.len()));
+    (encoded.0).extend(body.iter().filter(|byte| !byte.is_ascii_whitespace()));
+    let mut decoded = SecretBytes(vec![0; body.len()]);
+    let length = base64::engine::general_purpose::STANDARD
+        .decode_slice(&encoded.0, &mut decoded.0)
+        .map_err(|_| invalid())?;
+    Ed25519KeyPair::from_pkcs8_maybe_unchecked(&decoded.0[..length]).map_err(|_| invalid())
 }
 
 fn load_signing_key(path: &Path) -> Result<SecretBytes, ProjectError> {
@@ -807,6 +837,109 @@ mod tests {
             .to_string();
         assert!(!error.contains(std::str::from_utf8(sentinel).unwrap()));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The first key of RFC 8032, section 7.1, as `openssl genpkey` writes one.
+    const OPENSSL_KEY: [u8; 48] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20, 0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+        0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c,
+        0xae, 0x7f, 0x60,
+    ];
+    const OPENSSL_PUBLIC: [u8; 32] = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        let body = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    }
+
+    fn read_key(bytes: &[u8]) -> Result<Ed25519KeyPair, ProjectError> {
+        signing_key_pair(&SecretBytes(bytes.to_vec()))
+    }
+
+    #[test]
+    fn a_signing_key_from_openssl_is_read_as_der_and_as_pem() {
+        let text = pem("PRIVATE KEY", &OPENSSL_KEY);
+        for bytes in [
+            OPENSSL_KEY.to_vec(),
+            text.clone().into_bytes(),
+            text.replace('\n', "\r\n").into_bytes(),
+            text.trim_end().as_bytes().to_vec(),
+        ] {
+            let key = read_key(&bytes).unwrap();
+            assert_eq!(key.public_key().as_ref(), OPENSSL_PUBLIC);
+        }
+        let with_public = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let expected = Ed25519KeyPair::from_pkcs8(with_public.as_ref()).unwrap();
+        for bytes in [
+            with_public.as_ref().to_vec(),
+            pem("PRIVATE KEY", with_public.as_ref()).into_bytes(),
+        ] {
+            let key = read_key(&bytes).unwrap();
+            assert_eq!(key.public_key().as_ref(), expected.public_key().as_ref());
+        }
+    }
+
+    #[test]
+    fn a_malformed_signing_key_is_refused_without_showing_it() {
+        let text = pem("PRIVATE KEY", &OPENSSL_KEY);
+        let body = base64::engine::general_purpose::STANDARD.encode(OPENSSL_KEY);
+        let changed = |at: usize, byte: u8| {
+            let mut key = OPENSSL_KEY.to_vec();
+            key[at] = byte;
+            key
+        };
+        let mut mismatched = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        // The last byte is part of the public key that the file also has.
+        *mismatched.last_mut().unwrap() ^= 1;
+        let mut malformed: Vec<(&str, Vec<u8>)> = vec![
+            ("version", changed(4, 7)),
+            ("X25519", changed(11, 0x6e)),
+            ("outer length", changed(1, 0x2f)),
+            ("key length", changed(15, 0x1f)),
+            ("bytes after", [&OPENSSL_KEY[..], &[0]].concat()),
+            ("only the seed", OPENSSL_KEY[16..].to_vec()),
+            ("another public key", mismatched.clone()),
+            (
+                "another public key in PEM",
+                pem("PRIVATE KEY", &mismatched).into_bytes(),
+            ),
+            ("public key", pem("PUBLIC KEY", &OPENSSL_KEY).into_bytes()),
+            ("RSA", pem("RSA PRIVATE KEY", &OPENSSL_KEY).into_bytes()),
+            ("two keys", format!("{text}{text}").into_bytes()),
+            ("text before", format!("key\n{text}").into_bytes()),
+            ("text after", format!("{text}key\n").into_bytes()),
+            (
+                "no end",
+                text.replace("-----END PRIVATE KEY-----", "").into_bytes(),
+            ),
+            ("only the start", PEM_KEY_START.to_vec()),
+            ("empty", pem("PRIVATE KEY", &[]).into_bytes()),
+            ("not base64", text.replacen('M', "*", 1).into_bytes()),
+            ("cut base64", text.replacen('M', "", 1).into_bytes()),
+        ];
+        for length in 0..OPENSSL_KEY.len() {
+            malformed.push(("cut", OPENSSL_KEY[..length].to_vec()));
+            malformed.push((
+                "cut in PEM",
+                pem("PRIVATE KEY", &OPENSSL_KEY[..length]).into_bytes(),
+            ));
+        }
+        for (name, bytes) in malformed {
+            let error = read_key(&bytes).expect_err(name).to_string();
+            assert!(error.contains("not a valid Ed25519 PKCS#8 key"), "{name}");
+            assert!(!error.contains(&body[24..]), "{name}");
+        }
+        let locked = pem("ENCRYPTED PRIVATE KEY", &OPENSSL_KEY);
+        let error = read_key(locked.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("passphrase"), "{error}");
     }
 
     #[test]
