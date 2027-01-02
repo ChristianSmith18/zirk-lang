@@ -130,12 +130,13 @@
 
 ## 18. Whole requests on several threads
 
-- [ ] 18.1 Judge what runs around the routes, and show it in `zirk info --routes`; verify in `http_routes`.
-- [ ] 18.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
-- [ ] 18.3 Measure against the previous server and choose the number of threads.
-- [ ] 18.4 Run the full suite and `openspec validate --strict`.
+- [x] 18.1 Judge what runs around the routes, and show it in `zirk info --routes`; verify in `http_routes`.
+- [x] 18.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
+- [x] 18.3 Measure against the previous server and choose the number of threads.
+- [x] 18.4 Run the full suite and `openspec validate --strict`.
+- [ ] 18.5 Add and remove threads with the load and the processors of the machine; today there are three at most.
 
 ## 19. Thousands of connections
 
-- [ ] 19.1 Keep 8,000 connections open, with 24,576 tasks and timers; verify that 4,000 waiting requests get their answers.
+- [x] 19.1 Keep 8,000 connections open, with 24,576 tasks and timers; verify that 4,000 waiting requests get their answers.
 - [ ] 19.2 Measure the memory of an open connection.
