@@ -18,6 +18,6 @@
 
 ## 4. Verification
 
-- [ ] 4.1 Measure size and speed before and after: a text, JSON, an HTTP server and the eight programs of the comparison.
+- [x] 4.1 Measure size and speed before and after: a text, JSON, an HTTP server and the eight programs of the comparison.
 - [x] 4.2 Fix the largest size of the smallest program in a test.
-- [ ] 4.3 Run the full suite and `openspec validate --strict`.
+- [x] 4.3 Run the full suite and `openspec validate --strict`.
