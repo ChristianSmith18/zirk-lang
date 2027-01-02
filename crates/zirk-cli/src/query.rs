@@ -90,6 +90,15 @@ pub struct InfoAnswer {
 pub struct RoutesAnswer {
     pub version: u32,
     pub routes: Vec<RouteAnswer>,
+    /// What the program runs for every request around its routes: middleware,
+    /// the search of the route and the answers to errors.
+    pub around: AroundAnswer,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AroundAnswer {
+    pub independent: bool,
+    pub obstacles: Vec<ObstacleAnswer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -298,6 +307,24 @@ pub fn routes_answer(path: &Path) -> Result<RoutesAnswer, QueryFailure> {
             return Err(QueryFailure::reported(sink, silent));
         }
     };
+    let told = |obstacles: &[zirk_sema::RouteObstacle]| -> Vec<ObstacleAnswer> {
+        (obstacles.iter())
+            .map(|obstacle| ObstacleAnswer {
+                reason: obstacle.reason.clone(),
+                position: obstacle.at.map(|at| source_position(&result.sources, at)),
+            })
+            .collect()
+    };
+    let mut around: Vec<zirk_sema::RouteObstacle> = Vec::new();
+    for obstacle in (result.checked.http_servers.iter()).flat_map(|server| &server.obstacles) {
+        if !around.contains(obstacle) {
+            around.push(obstacle.clone());
+        }
+    }
+    let around = AroundAnswer {
+        independent: around.is_empty(),
+        obstacles: told(&around),
+    };
     let routes = result
         .checked
         .http_routes
@@ -306,17 +333,14 @@ pub fn routes_answer(path: &Path) -> Result<RoutesAnswer, QueryFailure> {
             route: route.label.clone(),
             position: source_position(&result.sources, route.at),
             independent: route.obstacles.is_empty(),
-            obstacles: route
-                .obstacles
-                .iter()
-                .map(|obstacle| ObstacleAnswer {
-                    reason: obstacle.reason.clone(),
-                    position: obstacle.at.map(|at| source_position(&result.sources, at)),
-                })
-                .collect(),
+            obstacles: told(&route.obstacles),
         })
         .collect();
-    Ok(RoutesAnswer { version: 1, routes })
+    Ok(RoutesAnswer {
+        version: 1,
+        routes,
+        around,
+    })
 }
 
 fn symbol_answer(
@@ -1342,19 +1366,15 @@ fn readable_routes(answer: &RoutesAnswer) -> String {
     if answer.routes.is_empty() {
         return "this program registers no HTTP route\n".to_owned();
     }
-    let mut output = String::new();
-    for route in &answer.routes {
-        let verdict = if route.independent {
+    let verdict = |independent| {
+        if independent {
             "may run on several threads"
         } else {
             "needs one thread"
-        };
-        output.push_str(&format!(
-            "{} ({}): {verdict}\n",
-            shown(&route.route),
-            readable_position(&route.position)
-        ));
-        for obstacle in &route.obstacles {
+        }
+    };
+    let tell = |output: &mut String, obstacles: &[ObstacleAnswer]| {
+        for obstacle in obstacles {
             let at = obstacle
                 .position
                 .as_ref()
@@ -1362,6 +1382,20 @@ fn readable_routes(answer: &RoutesAnswer) -> String {
                 .unwrap_or_default();
             output.push_str(&format!("  {at}{}\n", shown(&obstacle.reason)));
         }
+    };
+    let mut output = format!(
+        "around every route: {}\n",
+        verdict(answer.around.independent)
+    );
+    tell(&mut output, &answer.around.obstacles);
+    for route in &answer.routes {
+        output.push_str(&format!(
+            "{} ({}): {}\n",
+            shown(&route.route),
+            readable_position(&route.position),
+            verdict(route.independent)
+        ));
+        tell(&mut output, &route.obstacles);
     }
     output.push_str(
         "A server sends a route that may to other threads only while it takes long to answer.\n",

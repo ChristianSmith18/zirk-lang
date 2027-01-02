@@ -2574,16 +2574,14 @@ impl TcpListener {
         address: SocketAddr,
         grant: &EffectiveNetworkGrant,
     ) -> Result<Self, NetworkTransportError> {
-        grant
-            .authorize_listen(address)
-            .map_err(NetworkTransportError::from)?;
-        map_wait(crate::network_future::block_on_current(async move {
-            TokioTcpListener::bind(address)
-                .await
-                .map(|inner| Self { inner })
-                .map_err(crate::network_cause::io)
-        }))?
+        Self::bind_with_options(address, grant, &SocketOptions::default())
     }
+
+    /// Connections that the system keeps until the program accepts them, when
+    /// the program does not say how many. In Linux, one that does not fit
+    /// waits a second or more before it tries again. Each system lowers it to
+    /// the most that it allows.
+    const BACKLOG: u32 = if cfg!(unix) { 4096 } else { 1024 };
 
     /// Binds with a chosen backlog, address reuse and buffer sizes.
     pub(crate) fn bind_with_options(
@@ -2600,14 +2598,16 @@ impl TcpListener {
                 SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
             }
             .map_err(crate::network_cause::io)?;
-            // The default matches an ordinary bind on each host.
+            // Without it, a server that restarts could not have its port back
+            // at once. Windows does not need it, and there it would let
+            // another program take the port.
             socket
                 .set_reuseaddr(options.reuse_address.unwrap_or(cfg!(unix)))
                 .map_err(crate::network_cause::io)?;
             options.apply(&socket).map_err(crate::network_cause::io)?;
             socket.bind(address).map_err(crate::network_cause::io)?;
             socket
-                .listen(options.backlog.unwrap_or(1024))
+                .listen(options.backlog.unwrap_or(Self::BACKLOG))
                 .map(|inner| Self { inner })
                 .map_err(crate::network_cause::io)
         }))?

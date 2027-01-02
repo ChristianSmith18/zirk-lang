@@ -1263,6 +1263,30 @@ fn is_sent_as_it_is(response: &HttpResponseValues, accepted: &AcceptEncoding) ->
         && response.headers.get("content-encoding").is_none()
 }
 
+/// What [`RequestDispatch::respond`] does to a response, for one that no task of
+/// the program makes.
+async fn encoded_response(
+    mut response: HttpResponseValues,
+    accepted: &AcceptEncoding,
+) -> HttpResponseValues {
+    if response.body_producer.is_some() {
+        // Only a task of the program can write it, and no function that may
+        // run without one makes it.
+        return simple_response(500, b"response encoding failed");
+    }
+    if !is_sent_as_it_is(&response, accepted) {
+        return prepare_server_response(response, accepted)
+            .await
+            .unwrap_or_else(|_| simple_response(500, b"response encoding failed"));
+    }
+    if response.body.len() >= MINIMUM_COMPRESSIBLE_BODY_BYTES
+        && append_vary_accept_encoding(&mut response.headers).is_err()
+    {
+        return simple_response(500, b"response encoding failed");
+    }
+    response
+}
+
 async fn prepare_server_response(
     mut response: HttpResponseValues,
     accepted: &AcceptEncoding,
@@ -7610,6 +7634,20 @@ where
             // What is left of a refused body is not the next request.
             let refused = request.refusal.is_some();
             let upload = crate::http_upload::Progress::of(&request);
+            let request =
+                match (kept.as_ref().filter(|_| upload.is_none())).and_then(|kept| kept.here()) {
+                    None => request,
+                    Some(here) => match here.answer(request, limits.handler_timeout).await {
+                        Err(request) => request,
+                        Ok(response) => {
+                            let response = encoded_response(response, &accepted).await;
+                            let keep = !refused && kept.is_some_and(|kept| kept.admit_another());
+                            return Ok(to_hyper_response_keeping(response, keep).map(|body| {
+                                crate::http_reuse::KeptBody::new(body, in_flight).boxed_unsync()
+                            }));
+                        }
+                    },
+                };
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let cancellation = Arc::new(RequestTaskCancellation::default());
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7798,7 +7836,8 @@ pub(crate) fn run_callback_with_deadline<T>(
     let timeout_nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
     let deadline_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_fired = Arc::clone(&deadline_fired);
-    let watchdog = crate::executor::spawn_unjoined(move || {
+    // Without a task to end it in time, the request is not answered.
+    let Some((_, watchdog)) = crate::executor::start_unjoined(move || {
         crate::executor::sleep(timeout_nanos);
         if crate::executor::current_task_cancel_requested() {
             return 0;
@@ -7806,7 +7845,9 @@ pub(crate) fn run_callback_with_deadline<T>(
         watchdog_fired.store(true, std::sync::atomic::Ordering::Release);
         crate::executor::cancel_current(owner);
         0
-    });
+    }) else {
+        return Err(HttpRuntimeError::Timeout);
+    };
     let _watchdog_guard = ServerHandlerWatchdog(watchdog);
 
     let started = std::time::Instant::now();

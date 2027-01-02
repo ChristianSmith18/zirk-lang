@@ -272,6 +272,8 @@ pub unsafe extern "C" fn zirk_http_route_match(
             unsafe { path.as_str() },
         )
         .ok()??;
+        // SAFETY: as above.
+        crate::http_here::matched(unsafe { pattern.as_str() });
         let mut values = Vec::with_capacity(1 + matched.parameters.len() * 2);
         values.push(String::new());
         for (name, value) in matched.parameters {
@@ -1001,6 +1003,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
     let server_limits = crate::http_limits::take();
     use crate::http_runtime::HttpRuntimeError;
 
+    let shared = crate::http_here::take_shared();
     let result = (|| {
         let callback = callback.ok_or(HttpRuntimeError::Protocol)?;
         if !(1..=crate::http_serve::MOST_AT_ONCE).contains(&max_connections)
@@ -1021,6 +1024,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
                 chosen => chosen as usize,
             },
             counts_elsewhere: max_handlers != 0,
+            shared,
             header_timeout: std::time::Duration::from_millis(header_timeout_ms),
             drain_timeout: std::time::Duration::from_millis(drain_timeout_ms),
             server: server_limits,
@@ -2132,7 +2136,7 @@ fn server_error_response() -> crate::http_runtime::HttpResponseValues {
     }
 }
 
-fn internal_server_error_response() -> crate::http_runtime::HttpResponseValues {
+pub(crate) fn internal_server_error_response() -> crate::http_runtime::HttpResponseValues {
     crate::http_runtime::HttpResponseValues {
         status: zirk_runtime_core::http_values::HttpStatusCode::new(500)
             .expect("HTTP 500 is valid"),

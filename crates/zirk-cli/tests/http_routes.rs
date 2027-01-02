@@ -124,6 +124,9 @@ class Visit {
     construct(app: Shop) { this.app = app; }
     note(value: String): Void { this.seen += 1; this.notes.add(value); }
 }
+class Kinds { mut names: List<String>; construct(names: List<String>) { this.names = names; } }
+class Notes { mut lines: List<String> = []; add(value: String): Void { this.lines.add(value); } }
+class Loud { mut asked: Int32 = 0; _equals(other: Loud): Boolean { this.asked += 1; return true; } }
 class Tally { static inmut limit: Int32 = 9; }
 class Base { mut level: Int32; construct() { this.level = 0; } }
 class Derived extends Base { construct() { super(); } }
@@ -150,6 +153,14 @@ fn users_json(): String throws JsonConversionError {
 
 /// What `zirk info --routes --json` answers about each route.
 fn verdicts(name: &str, main: &str) -> Vec<Value> {
+    answer(name, main)["routes"]
+        .as_array()
+        .expect("routes")
+        .clone()
+}
+
+/// The whole answer of `zirk info --routes --json`.
+fn answer(name: &str, main: &str) -> Value {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("http_routes");
     std::fs::create_dir_all(&directory).expect("workspace");
     let path = directory.join(format!("{name}.zrk"));
@@ -165,8 +176,7 @@ fn verdicts(name: &str, main: &str) -> Vec<Value> {
     let shown = String::from_utf8_lossy(&output.stdout);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{shown}{errors}");
-    let answer: Value = serde_json::from_str(&shown).expect("JSON");
-    answer["routes"].as_array().expect("routes").clone()
+    serde_json::from_str(&shown).expect("JSON")
 }
 
 /// `route(path, body)` for a function that answers what `body` says.
@@ -294,7 +304,7 @@ fn what_a_task_or_later_code_changes_is_not_independent() {
 fn what_needs_its_thread_or_an_order_is_not_independent() {
     let main = [
         "    inmut lock: Mutex<Int32> = Mutex(1);\n    mut channel: Channel<Int32> = Channel(4);\n    inmut work: Fn() => Int32 = (): Int32 => 1;\n    mut changing: Fn() => Int32 = work;\n    mut numbers: List<Int32> = [1, 2];\n",
-        &route("/no-console", "{ stdout.println(\"asked\"); return text(\"ok\"); }"),
+        &route("/ok-console", "{ stdout.println(\"asked\"); return text(\"ok\"); }"),
         &route("/no-file", "{ _ = File.exists(Path(\"a.txt\")); return text(\"ok\"); }"),
         &route("/no-client", "{ match URL.parse(\"http://127.0.0.1:1/\") { Ok(url) => { _ = HTTP.get(url); } Error(_) => {} } return text(\"ok\"); }"),
         &route("/no-environment", "text(Environment.get(\"HOME\") ?? \"none\")"),
@@ -328,6 +338,53 @@ fn what_a_request_makes_is_apart_from_what_it_keeps() {
 
 /// Once a scope is kept in the application, what is written in a scope may be
 /// in the one that another request reads.
+/// Every route here uses a list of texts that all of them share, so only what
+/// keeps each list tells apart the ones that a request makes.
+#[test]
+fn a_list_of_the_request_is_not_the_shared_one_of_its_type() {
+    let main = [
+        "    inmut state = Kinds([\"a\"]);\n    mut shared: List<String> = [\"a\"];\n",
+        &route("/ok-made", "{ mut own: List<String> = []; own.add(state.names[0]); return text(own[0]); }"),
+        &route("/ok-made-later", "{ mut own: List<String> = List(); if request.target() == \"x\" { own = state.names.clone(); } own.add(\"y\"); return text(own[0] + state.names[0]); }"),
+        &route("/ok-field", "{ inmut own = Notes(); own.add(state.names[0]); return text(own.lines[0]); }"),
+    ]
+    .concat();
+    check("own_lists", &main);
+
+    let main = [
+        "    inmut state = Kinds([\"a\"]);\n    inmut notes = Notes();\n    mut kept: List<List<String>> = [];\n",
+        &route("/no-read", "text(state.names[0] + notes.lines.length.to_string() + kept.length.to_string())"),
+        &route("/no-shared-field", "{ notes.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-condition", "{ mut own: List<String> = []; if request.target() == \"x\" { own = state.names; } own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-alias", "{ inmut own = state.names; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-alias-of-alias", "{ inmut first = state.names; inmut own = first; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-left-behind", "{ mut own: List<String> = []; kept.add(own); own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-replaced", "{ mut own: List<String> = []; state.names = own; own.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-given", "{ push_to(state.names); return text(\"ok\"); }"),
+        &route("/no-loop", "{ for own in kept { own.add(\"x\"); } return text(\"ok\"); }"),
+        &route("/no-field-given", "{ inmut own = Kinds(state.names); own.names.add(\"x\"); return text(\"ok\"); }"),
+    ]
+    .concat();
+    check("shared_lists", &main);
+}
+
+/// A collection compares its values with the method of their class, however
+/// deep the class is.
+#[test]
+fn what_a_collection_compares_is_judged() {
+    let main = [
+        "    inmut loud = Loud();\n    inmut names: List<String> = [\"a\"];\n    inmut direct: List<Loud> = [loud];\n    inmut pairs: List<Tuple<Int32, Loud>> = [(1, loud)];\n    inmut nested: List<List<Loud>> = [[loud]];\n    inmut either: List<Loud | String> = [loud];\n",
+        &route("/ok-names", "text(names.contains(\"a\").to_string())"),
+        &route("/no-asked", "text(loud.asked.to_string())"),
+        &route("/no-direct", "text(direct.contains(Loud()).to_string())"),
+        &route("/no-pairs", "text(pairs.contains((1, Loud())).to_string())"),
+        &route("/no-nested", "text(nested.contains([Loud()]).to_string())"),
+        &route("/no-either", "text(either.contains(\"a\").to_string())"),
+    ]
+    .concat();
+    check("compares", &main);
+}
+
 #[test]
 fn what_a_request_leaves_behind_is_shared() {
     let main = [
@@ -463,4 +520,47 @@ fn what_changes_before_serving_is_fixed() {
     ]
     .concat();
     check("before", &main);
+}
+
+/// What runs around the routes is judged apart from the routes, which the
+/// program runs when they need it.
+#[test]
+fn what_runs_around_the_routes_is_judged_by_itself() {
+    let around = |name, middleware: &str| {
+        let main = [
+            "    inmut counter = Counter();\n    inmut lock: Mutex<Int32> = Mutex(1);\n    _ = router.add_middleware((request: HTTPRequest, next: HTTPNext): HTTPResponse => { ",
+            middleware,
+            " return next.proceed(request); });\n",
+            &route("/no-count", "text(counter.next().to_string())"),
+            &route("/ok-text", "text(\"ok\")"),
+        ]
+        .concat();
+        let answer = answer(name, &main);
+        let independent = answer["around"]["independent"]
+            .as_bool()
+            .expect("a verdict");
+        (independent, answer["around"]["obstacles"].to_string())
+    };
+    for (name, middleware) in [
+        ("around_nothing", ""),
+        ("around_log", "stdout.println(request.target());"),
+        ("around_own", "mut own: List<String> = []; push_to(own);"),
+    ] {
+        let (independent, obstacles) = around(name, middleware);
+        assert!(independent, "{middleware}: {obstacles}");
+    }
+    for (name, middleware) in [
+        ("around_writes", "_ = counter.next();"),
+        (
+            "around_reads",
+            "if counter.read() > 3 { return text(\"no\"); }",
+        ),
+        ("around_waits", "Timer.sleep(1ms);"),
+        (
+            "around_locks",
+            "_ = lock.with((value: Int32): Int32 => value);",
+        ),
+    ] {
+        assert!(!around(name, middleware).0, "{middleware}");
+    }
 }

@@ -1846,6 +1846,16 @@ pub struct CheckedProgram {
     /// The functions that answer HTTP requests, and what keeps each one from
     /// running for several requests at once.
     pub http_routes: Vec<HttpRoute>,
+    /// What each server runs for every request, around the functions of its
+    /// routes. `at` is the call of the library that serves.
+    pub http_servers: Vec<HttpRoute>,
+    /// The servers whose whole answer may run on any thread, and the routes
+    /// that then have to go back to the thread of the program. Empty as
+    /// [`Self::shared_routes`] is.
+    pub shared_servers: HashSet<Span>,
+    pub program_routes: HashSet<Span>,
+    /// The patterns of those routes.
+    pub program_patterns: HashSet<Span>,
     /// The functions that a server may run on other threads, by where the
     /// program gives them, with the number of the route. Empty unless whoever
     /// lowers the program calls [`CheckedProgram::share_independent_routes`].
@@ -2328,6 +2338,23 @@ impl CheckedProgram {
             .filter_map(|route| route.handler)
             .zip(0..)
             .collect();
+    }
+
+    /// Lets the servers that may do it answer whole requests on several threads.
+    /// Follows [`Self::share_independent_routes`].
+    pub fn share_independent_servers(&mut self) {
+        self.shared_servers = (self.http_servers.iter())
+            .filter(|server| server.obstacles.is_empty())
+            .map(|server| server.at)
+            .collect();
+        if !self.shared_servers.is_empty() {
+            let stays = (self.http_routes.iter()).filter(|route| {
+                (route.handler.as_ref())
+                    .is_some_and(|handler| !self.shared_routes.contains_key(handler))
+            });
+            self.program_routes = stays.clone().filter_map(|route| route.handler).collect();
+            self.program_patterns = stays.filter_map(|route| route.pattern).collect();
+        }
     }
 
     /// Whether two types are the same but for the lengths of `T[n]` anywhere
@@ -6414,8 +6441,8 @@ impl<'a> Checker<'a> {
             self.validate_lock_view_calls(program);
         }
         let declarations_only = self.only_bodies.is_some();
-        let http_routes = if declarations_only {
-            Vec::new()
+        let (http_routes, http_servers) = if declarations_only {
+            Default::default()
         } else {
             self.reject_fields_that_start_with_their_class();
             self.report_early_reads(program);
@@ -6537,6 +6564,10 @@ impl<'a> Checker<'a> {
             pattern_singletons: self.pattern_singletons,
             suspend_summaries,
             http_routes,
+            http_servers,
+            shared_servers: HashSet::new(),
+            program_routes: HashSet::new(),
+            program_patterns: HashSet::new(),
             shared_routes: HashMap::new(),
             standard_stream_source_modules: self.standard_stream_source_modules,
             native_stringifiable: self.native_stringifiable,

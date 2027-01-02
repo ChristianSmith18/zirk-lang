@@ -351,6 +351,11 @@ fn finish(
         ..
     } = program;
     checked.share_independent_routes();
+    // `zirk watch` replaces the functions that answer, from the thread of the
+    // program.
+    if product != Product::Objects {
+        checked.share_independent_servers();
+    }
 
     let mut portable_packages = match load_portable_package_links(module_roots) {
         Ok(packages) => packages,

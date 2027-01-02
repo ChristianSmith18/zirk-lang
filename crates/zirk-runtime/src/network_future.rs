@@ -27,6 +27,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
         crate::network_hooks::set_driver(crate::network_hooks::Driver {
             wake: relief::wake_driver,
             run_while_idle: relief::drive_while_idle,
+            run_between_tasks: relief::drive_between_tasks,
             settle: relief::settle,
         });
         let reactor = tokio::runtime::Builder::new_current_thread()
@@ -62,6 +63,10 @@ mod beside {
 
     /// Rounds of woken operations before the reactor looks at the system.
     const ROUNDS: usize = 16;
+    /// Operations polled before the program may run what they woke. Without a
+    /// pause, all the requests that arrive together are read before the first
+    /// one starts, and they stay together from then on.
+    const TOGETHER: usize = 64;
 
     struct Woken {
         operations: VecDeque<Arc<Operation>>,
@@ -70,12 +75,12 @@ mod beside {
     }
 
     /// One for each reactor.
-    static WOKEN: [Mutex<Woken>; 2] = [const {
+    static WOKEN: [Mutex<Woken>; super::REACTORS] = [const {
         Mutex::new(Woken {
             operations: VecDeque::new(),
             runner: None,
         })
-    }; 2];
+    }; super::REACTORS];
 
     fn woken(reactor: usize) -> MutexGuard<'static, Woken> {
         WOKEN[reactor]
@@ -158,22 +163,48 @@ mod beside {
     }
 
     /// Polls every woken operation of `reactor`. `context` is woken when there
-    /// are more.
-    pub(super) fn poll(reactor: usize, context: &Context<'_>) {
+    /// are more. After many, it stops as soon as `wanted` says that the thread
+    /// has something else to do.
+    pub(super) fn poll(
+        reactor: usize,
+        context: &mut Context<'_>,
+        mut wanted: impl FnMut(&mut Context<'_>) -> bool,
+    ) -> bool {
+        /// What the operations answered here joined the collector, which must
+        /// not wait for a thread that waits for the system.
+        struct Turn;
+
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                crate::http_here::leave();
+            }
+        }
+
+        let _turn = (reactor > 0).then_some(Turn);
+        let mut polled = 0;
         for _ in 0..ROUNDS {
-            let operations = {
+            let mut operations = {
                 let mut woken = woken(reactor);
                 if woken.operations.is_empty() {
                     woken.runner = Some(context.waker().clone());
-                    return;
+                    return false;
                 }
                 std::mem::take(&mut woken.operations)
             };
-            for operation in operations {
+            while let Some(operation) = operations.pop_front() {
                 operation.poll(reactor);
+                polled += 1;
+                if polled % TOGETHER == 0 && wanted(context) {
+                    // What is left goes before what was woken meanwhile.
+                    let mut woken = woken(reactor);
+                    operations.append(&mut woken.operations);
+                    woken.operations = operations;
+                    return true;
+                }
             }
         }
         context.waker().wake_by_ref();
+        false
     }
 
     /// Nobody runs the first reactor from now on, so nobody has to be woken.
@@ -235,6 +266,7 @@ mod relief {
     use std::pin::pin;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
     use std::thread::Thread;
     use std::time::{Duration, Instant};
 
@@ -270,7 +302,11 @@ mod relief {
     async fn until(notice: &Notify) {
         let mut notice = pin!(notice.notified());
         poll_fn(|context| {
-            super::beside::poll(0, context);
+            if super::beside::poll(0, context, |context| {
+                notice.as_mut().poll(context).is_ready()
+            }) {
+                return Poll::Ready(());
+            }
             notice.as_mut().poll(context)
         })
         .await;
@@ -312,6 +348,35 @@ mod relief {
         true
     }
 
+    /// Runs the reactor once on this thread, without waiting for anything, so
+    /// that what the last tasks answered does not wait for all the others.
+    pub(crate) fn drive_between_tasks() {
+        let Some(runtime) = super::NETWORK_RUNTIME.get() else {
+            return;
+        };
+        if super::CROWDED.load(Ordering::Relaxed)
+            || STANDING_IN.load(Ordering::SeqCst)
+            || TAKEN.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let _place = Place::take();
+        runtime.block_on(async {
+            // Looks at the system between both.
+            for look in [true, false] {
+                poll_fn(|context| {
+                    super::beside::poll(0, context, |_| true);
+                    Poll::Ready(())
+                })
+                .await;
+                if look {
+                    tokio::task::yield_now().await;
+                }
+            }
+            super::beside::leave();
+        });
+    }
+
     /// Turns of the reactor that let stopped operations end, and those that end
     /// because of them.
     const LAST_TURNS: usize = 16;
@@ -347,8 +412,8 @@ mod relief {
         runtime.block_on(async {
             for _ in 0..LAST_TURNS {
                 poll_fn(|context| {
-                    super::beside::poll(0, context);
-                    std::task::Poll::Ready(())
+                    super::beside::poll(0, context, |_| false);
+                    Poll::Ready(())
                 })
                 .await;
                 tokio::task::yield_now().await;
@@ -425,29 +490,71 @@ pub(crate) fn processors() -> usize {
 /// The program, both reactors, and one for everything else.
 const PROCESSORS_FOR_TWO: usize = 4;
 
-/// Starts the reactor that shares the connections of a busy server. There is
-/// none where it would only take time from the thread that runs the program.
-fn has_second_reactor() -> bool {
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    *STARTED.get_or_init(|| {
-        processors() >= PROCESSORS_FOR_TWO
-            && tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .and_then(|reactor| {
-                    std::thread::Builder::new()
-                        .name("zirk-network-reactor-2".to_owned())
-                        .spawn(move || {
-                            REACTOR.set(1);
-                            reactor.block_on(std::future::poll_fn(|context| {
-                                beside::poll(1, context);
-                                Poll::<()>::Pending
-                            }));
-                        })
-                })
-                .is_ok()
+/// The most reactors that answer by themselves. More than this take the time of
+/// each other: with 18 processors, 3 answered a tenth more short requests than 5
+/// with half the processor time for each one, and 7 and 9 answered fewer still.
+/// What computes for long has threads of its own.
+const MOST_ANSWERING: usize = 3;
+/// Those and the first one.
+const REACTORS: usize = MOST_ANSWERING + 1;
+
+/// Reactors besides the first, started when a busy server needs them. There are
+/// none where they would only take time from the thread that runs the program.
+/// One is enough while that thread answers every request; those that answer by
+/// themselves leave it with little to do, and are more.
+fn other_reactors() -> usize {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    static MORE: OnceLock<usize> = OnceLock::new();
+    let answers_here = ANSWERS_HERE.load(Ordering::Relaxed);
+    if processors() < if answers_here { 2 } else { PROCESSORS_FOR_TWO }
+        || !*ONE.get_or_init(|| start_reactor(1))
+    {
+        return 0;
+    }
+    if !answers_here {
+        return 1;
+    }
+    *MORE.get_or_init(|| {
+        1 + (2..=processors().min(MOST_ANSWERING))
+            .take_while(|&number| start_reactor(number))
+            .count()
     })
+}
+
+fn start_reactor(number: usize) -> bool {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .and_then(|reactor| {
+            std::thread::Builder::new()
+                .name(format!("zirk-network-reactor-{}", number + 1))
+                .stack_size(REACTOR_STACK_BYTES)
+                .spawn(move || {
+                    REACTOR.set(number);
+                    reactor.block_on(std::future::poll_fn(|context| {
+                        beside::poll(number, context, |_| false);
+                        Poll::<()>::Pending
+                    }));
+                })
+        })
+        .is_ok()
+}
+
+/// A function of the program recurses as deep as in a task, above what the
+/// protocol uses.
+const REACTOR_STACK_BYTES: usize = crate::context::DEFAULT_TASK_STACK_BYTES + (512 << 10);
+
+/// Whether a server answers on the threads of the reactors.
+static ANSWERS_HERE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn answer_on_reactors() {
+    ANSWERS_HERE.store(true, Ordering::Relaxed);
+}
+
+/// Whether this thread runs a reactor that the program never runs.
+pub(crate) fn runs_a_reactor() -> bool {
+    REACTOR.get() != 0
 }
 
 thread_local! {
@@ -463,10 +570,20 @@ static SHARING: AtomicUsize = AtomicUsize::new(0);
 /// become active, so the idle ones do not count.
 fn reactor_in(sharing: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    if sharing % 2 == 1 && has_second_reactor() {
-        NEXT.fetch_add(1, Ordering::Relaxed) % 2
+    let others = if sharing % 2 == 1 {
+        other_reactors()
     } else {
         0
+    };
+    if others == 0 {
+        return 0;
+    }
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    if ANSWERS_HERE.load(Ordering::Relaxed) {
+        // The first one answers nothing by itself.
+        1 + next % others
+    } else {
+        next % (others + 1)
     }
 }
 
@@ -572,7 +689,9 @@ impl ConnectionPlace {
         let now = processors() > 1
             && load::is_full()
             && Self::crowded(before, open_connections())
-            && (processors() >= PROCESSORS_FOR_TWO || answer_time::is_long());
+            && (processors() >= PROCESSORS_FOR_TWO
+                || ANSWERS_HERE.load(Ordering::Relaxed)
+                || answer_time::is_long());
         if now != before
             && CROWDED
                 .compare_exchange(before, now, Ordering::AcqRel, Ordering::Relaxed)
@@ -695,6 +814,30 @@ pub(crate) mod load {
         };
     }
 
+    /// What the thread of the program would take for a request that answers
+    /// little. It is as if it had worked that much more for each one that a
+    /// reactor answered, because all of them would come back.
+    const ONE: Duration = Duration::from_micros(5);
+    /// Requests that a reactor counts by itself before it tells the others.
+    const TOGETHER: u32 = 32;
+    static ELSEWHERE: AtomicU32 = AtomicU32::new(0);
+
+    /// Notes a request that this reactor answered by itself.
+    pub(crate) fn answered_here() {
+        thread_local! {
+            static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let mine = MINE.get() + 1;
+        MINE.set(mine % TOGETHER);
+        if mine == TOGETHER {
+            ELSEWHERE.fetch_add(TOGETHER, Ordering::Relaxed);
+        }
+    }
+
+    fn answered_elsewhere() -> Duration {
+        ONE.saturating_mul(ELSEWHERE.swap(0, Ordering::Relaxed))
+    }
+
     /// Notes a request that the thread of the program is about to answer.
     pub(crate) fn request() {
         if processors() < 2 {
@@ -713,8 +856,8 @@ pub(crate) mod load {
                 return;
             };
             if let Some((start, before)) = window.start.replace((now, worked)) {
-                let part =
-                    worked.saturating_sub(before).as_secs_f64() / (now - start).as_secs_f64();
+                let worked = worked.saturating_sub(before) + answered_elsewhere();
+                let part = worked.as_secs_f64() / (now - start).as_secs_f64();
                 let was_full = window.watch.full;
                 window.watch.measured(start, now, part);
                 if window.watch.full != was_full {
@@ -1168,6 +1311,34 @@ mod tests {
     }
 
     #[test]
+    fn the_network_goes_on_while_many_tasks_are_ready() {
+        const TURNS: usize = 20_000;
+        let _gc_guard = crate::collector::test_support::test_guard();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let polled_at = Arc::new(AtomicUsize::new(usize::MAX));
+        let (turns_taken, polled) = (Arc::clone(&turns), Arc::clone(&polled_at));
+        let outcome = Executor::new().run_with_root(move || {
+            runtime();
+            let turns_seen = Arc::clone(&turns_taken);
+            let operation = beside::spawn(
+                async move {
+                    polled.store(turns_seen.load(Ordering::Acquire), Ordering::Release);
+                },
+                false,
+            );
+            // The executor always has something ready until the last turn.
+            for _ in 0..TURNS {
+                turns_taken.fetch_add(1, Ordering::AcqRel);
+                yield_now();
+            }
+            block_on_current(operation).unwrap().unwrap();
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        assert!(polled_at.load(Ordering::Acquire) < TURNS / 2);
+    }
+
+    #[test]
     fn an_operation_that_panics_or_is_dropped_ends_alone() {
         let outcome = Executor::new().run_with_root(|| {
             let place = ConnectionPlace::first();
@@ -1261,10 +1432,10 @@ mod tests {
             }
             cancel_current(waiting);
             yield_now();
-            for _ in 0..10_000 {
-                if dropped.load(Ordering::Acquire) {
-                    break;
-                }
+            // This thread stays away from the reactor, so the native one has to
+            // take its place first.
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !dropped.load(Ordering::Acquire) && std::time::Instant::now() < limit {
                 std::thread::yield_now();
             }
             assert!(dropped.load(Ordering::Acquire));
@@ -1379,7 +1550,7 @@ mod tests {
     #[test]
     fn a_stream_follows_its_connection_to_the_second_reactor_and_back() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if !has_second_reactor() {
+        if other_reactors() == 0 {
             return;
         }
         struct Stream(MovingStream);

@@ -629,6 +629,7 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
                     max_connections: 4,
                     max_handlers: 1,
                     counts_elsewhere: true,
+                    shared: false,
                     header_timeout: Duration::from_secs(5),
                     drain_timeout: Duration::from_secs(5),
                     server: ServerLimits {
@@ -682,6 +683,7 @@ fn overlap_after_leaving(counts_elsewhere: bool) -> bool {
                     max_connections: 4,
                     max_handlers: 1,
                     counts_elsewhere,
+                    shared: false,
                     header_timeout: Duration::from_secs(5),
                     drain_timeout: Duration::from_secs(5),
                     server: ServerLimits::default(),

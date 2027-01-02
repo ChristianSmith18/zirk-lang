@@ -17534,7 +17534,7 @@ impl<'a> FunctionLowering<'a> {
                             };
                             let callback_signature =
                                 &self.module.closures[callback_layout as usize];
-                            let [IrType::Object(request_class_id)] =
+                            let &[IrType::Object(request_class_id)] =
                                 callback_signature.params.as_slice()
                             else {
                                 unreachable!("HTTP handler takes one HTTPRequest")
@@ -17543,6 +17543,9 @@ impl<'a> FunctionLowering<'a> {
                             else {
                                 unreachable!("HTTP handler returns an HTTPResponse")
                             };
+                            if self.checked.shared_servers.contains(&span) {
+                                self.say_server_is_shared(span);
+                            }
                             self.emit(
                                 InstKind::HttpServerServeListener {
                                     listener_handle,
@@ -17555,7 +17558,7 @@ impl<'a> FunctionLowering<'a> {
                                     drain_timeout_ms,
                                     callback,
                                     callback_layout,
-                                    request_class_id: *request_class_id,
+                                    request_class_id,
                                     response_class_id,
                                     enum_id,
                                 },

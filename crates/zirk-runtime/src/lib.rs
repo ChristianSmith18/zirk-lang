@@ -65,6 +65,7 @@ mod filesystem;
 mod http3_transport;
 pub mod http_api;
 mod http_body_memory;
+mod http_here;
 #[cfg(test)]
 mod http_identity_tests;
 mod http_limits;

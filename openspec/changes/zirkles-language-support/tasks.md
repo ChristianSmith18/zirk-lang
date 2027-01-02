@@ -118,7 +118,7 @@
 - [x] 16.1 Judge a route by the fields and collections it shares and by the functions that a function value can be; verify routes that only look safe, in `http_routes`.
 - [x] 16.2 Bound the memory of all the bodies of a server with `max_body_memory_bytes`; verify HTTP/1.1 and HTTP/2 with more large bodies than fit.
 - [x] 16.3 Accept 1,024 connections and handlers without configuration.
-- [ ] 16.4 Run the full suite and `openspec validate --strict`.
+- [x] 16.4 Run the full suite and `openspec validate --strict`.
 
 ## 17. Bodies larger than the memory
 
@@ -127,3 +127,16 @@
 - [x] 17.3 Keep the files of a form on disk, temporary or in a folder that the program chooses; verify a failure, a client that leaves, and a folder without permission.
 - [x] 17.4 Send a large body by parts from the client.
 - [ ] 17.5 Run the full suite and `openspec validate --strict`.
+
+## 18. Whole requests on several threads
+
+- [x] 18.1 Judge what runs around the routes, and show it in `zirk info --routes`; verify in `http_routes`.
+- [x] 18.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
+- [x] 18.3 Measure against the previous server and choose the number of threads.
+- [x] 18.4 Run the full suite and `openspec validate --strict`.
+- [ ] 18.5 Add and remove threads with the load and the processors of the machine; today there are three at most.
+
+## 19. Thousands of connections
+
+- [x] 19.1 Keep 8,000 connections open, with 24,576 tasks and timers; verify that 4,000 waiting requests get their answers.
+- [ ] 19.2 Measure the memory of an open connection.

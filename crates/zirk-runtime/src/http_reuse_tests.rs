@@ -61,6 +61,7 @@ fn serve_with<T: Send + 'static>(
                     transfer_timeout,
                     limits,
                     Reuse {
+                        here: None,
                         budget,
                         phase: updates,
                         streams: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -197,6 +198,7 @@ fn requests_that_follow_closely_share_a_task_and_nothing_else() {
                     BOUND,
                     ServerLimits::default(),
                     Reuse {
+                        here: None,
                         budget,
                         phase: updates,
                         streams: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -490,6 +492,7 @@ fn outlasts_a_second_of_pieces(size: usize) -> bool {
     runtime.block_on(async {
         let (_phase, phase) = tokio::sync::watch::channel(Phase::Open);
         let reuse = Reuse {
+            here: None,
             budget: Budget::new(u64::MAX),
             phase,
             streams: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -636,6 +639,7 @@ fn listen<T: Send + 'static>(
                     max_connections,
                     max_handlers: 4,
                     counts_elsewhere: true,
+                    shared: false,
                     header_timeout: BOUND,
                     drain_timeout: BOUND,
                     server: ServerLimits::default(),

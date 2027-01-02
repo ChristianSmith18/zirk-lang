@@ -95,6 +95,57 @@ The server methods that keep connections SHALL answer simultaneous requests over
 - **WHEN** the server is asked to stop while a connection has requests in flight
 - **THEN** it takes no more, answers those and closes the connection
 
+### Requirement: A route is judged by the places it shares
+The check that lets a route run on another thread SHALL tell apart the fields of
+a class, and what a request makes from what it shares. A change SHALL keep a
+route on the thread of the program only when it can be of memory that the route
+reaches from what it shares and that it reads or writes. A function value SHALL
+be judged by every function of its type that can be the value, and a change that
+happens only before the program serves SHALL NOT count.
+
+#### Scenario: A scope that keeps the application
+- **WHEN** a route makes an object that keeps the shared application, and writes only in that object
+- **THEN** the route may run on another thread
+
+#### Scenario: A list that the request makes
+- **WHEN** a middleware makes a list of texts and adds to it, and the router that requests share has lists of the same type
+- **THEN** the route may run on another thread
+- **AND** it may not when that list can also be one that requests share
+
+#### Scenario: A stored function that changes something shared
+- **WHEN** a route calls the functions of a list and one of them changes a shared object
+- **THEN** the route, and every route that reads that object, runs on the thread of the program
+
+#### Scenario: What the program prepares
+- **WHEN** the program fills a list before it serves, and nothing that runs while it serves changes the list
+- **THEN** a route that reads the list may run on another thread
+
+### Requirement: A thread answers a whole request where nothing needs the program
+A server SHALL answer a request without the thread of the program when the
+compiler proved that neither its route nor what runs around the routes needs that
+thread. Status, headers, body, order of the middleware, and limits MUST be the
+same as on the thread of the program. A route that needs the program SHALL run
+there, one at a time with every other function that does. A machine with few
+processors SHALL answer on all of them.
+
+#### Scenario: Short routes and one that counts
+- **WHEN** many connections ask at once for a route that only computes and for one that adds to a shared counter
+- **THEN** every answer is right and the counter has the exact number of requests
+
+#### Scenario: A middleware that writes
+- **WHEN** a middleware changes an object that requests share
+- **THEN** every request is answered from the thread of the program
+
+### Requirement: A server keeps thousands of connections open
+A server SHALL keep up to 8,000 connections open, and as many handlers in
+progress, without configuration. `max_connections` and `max_handler_tasks` SHALL
+accept up to 8,000. A connection beyond the limit SHALL wait until another one
+ends, and MUST NOT stop the ones that are open.
+
+#### Scenario: Requests that wait
+- **WHEN** 4,000 clients ask at once for a route that waits 50 milliseconds
+- **THEN** every one gets its answer, and the waits run at the same time
+
 ### Requirement: A route can receive a form while it arrives
 
 `HTTPRouter.route_upload` SHALL give its handler the parts of a `multipart/form-data` body one after the other, with a limit of its own, and ask the client for no more than the handler reads. Middleware and steps MUST run before any of the body is received. The client SHALL have 30 seconds to send something and a least average of 1 KiB per second, and the time of the handler MUST NOT count while it waits for the client.
@@ -151,6 +202,17 @@ A body that a producer gives SHALL NOT have a limit for its whole size, and the 
 - **WHEN** a handler moves the file to a path that the program may not write
 - **THEN** it gets `FileError.PermissionDenied`, and the file goes away with the request
 
+### Requirement: The bodies of a server share a bounded memory
+A server SHALL bound what the HTTP/1.1 and HTTP/2 bodies of all its connections
+hold together. A body of up to 64 KiB SHALL be received without waiting. A larger
+one SHALL first take room for all it may need, in order of arrival, without being
+read while it waits, and SHALL be answered `503` with `Retry-After` when it gets
+none within 30 seconds.
+
+#### Scenario: More large bodies than fit
+- **WHEN** several connections send large bodies and only one fits
+- **THEN** they are received one after the other, each is answered, and small ones do not wait
+
 ## MODIFIED Requirements
 
 ### Requirement: Multipart form parsing is bounded and binary safe
@@ -171,34 +233,3 @@ Servers SHALL parse `multipart/form-data` only when one valid content type and b
 #### Scenario: Multipart framing or limits are invalid
 - **WHEN** a body has malformed framing, invalid disposition metadata, or exceeds a configured bound
 - **THEN** parsing returns a typed protocol or limit error without exposing partial parts
-
-### Requirement: A route is judged by the places it shares
-The check that lets a route run on another thread SHALL tell apart the fields of
-a class, and what a request makes from what it shares. A change SHALL keep a
-route on the thread of the program only when it can be of memory that the route
-reaches from what it shares and that it reads or writes. A function value SHALL
-be judged by every function of its type that can be the value, and a change that
-happens only before the program serves SHALL NOT count.
-
-#### Scenario: A scope that keeps the application
-- **WHEN** a route makes an object that keeps the shared application, and writes only in that object
-- **THEN** the route may run on another thread
-
-#### Scenario: A stored function that changes something shared
-- **WHEN** a route calls the functions of a list and one of them changes a shared object
-- **THEN** the route, and every route that reads that object, runs on the thread of the program
-
-#### Scenario: What the program prepares
-- **WHEN** the program fills a list before it serves, and nothing that runs while it serves changes the list
-- **THEN** a route that reads the list may run on another thread
-
-### Requirement: The bodies of a server share a bounded memory
-A server SHALL bound what the HTTP/1.1 and HTTP/2 bodies of all its connections
-hold together. A body of up to 64 KiB SHALL be received without waiting. A larger
-one SHALL first take room for all it may need, in order of arrival, without being
-read while it waits, and SHALL be answered `503` with `Retry-After` when it gets
-none within 30 seconds.
-
-#### Scenario: More large bodies than fit
-- **WHEN** several connections send large bodies and only one fits
-- **THEN** they are received one after the other, each is answered, and small ones do not wait
