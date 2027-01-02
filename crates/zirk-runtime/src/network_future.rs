@@ -491,8 +491,10 @@ pub(crate) fn processors() -> usize {
 const PROCESSORS_FOR_TWO: usize = 4;
 
 /// The most reactors that answer by themselves. More than this take the time of
-/// each other without answering more.
-const MOST_ANSWERING: usize = 9;
+/// each other: with 18 processors, 3 answered a tenth more short requests than 5
+/// with half the processor time for each one, and 7 and 9 answered fewer still.
+/// What computes for long has threads of its own.
+const MOST_ANSWERING: usize = 3;
 /// Those and the first one.
 const REACTORS: usize = MOST_ANSWERING + 1;
 
@@ -513,19 +515,10 @@ fn other_reactors() -> usize {
         return 1;
     }
     *MORE.get_or_init(|| {
-        let answering = answering(processors());
-        1 + (2..=answering)
+        1 + (2..=processors().min(MOST_ANSWERING))
             .take_while(|&number| start_reactor(number))
             .count()
     })
-}
-
-/// The reactors that answer by themselves: one for each processor of a small
-/// machine, and half of them in one that has other programs to run.
-fn answering(processors: usize) -> usize {
-    (processors / 2)
-        .max(processors.min(PROCESSORS_FOR_TWO))
-        .min(MOST_ANSWERING)
 }
 
 fn start_reactor(number: usize) -> bool {

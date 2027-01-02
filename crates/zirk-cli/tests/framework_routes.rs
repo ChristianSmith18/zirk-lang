@@ -140,20 +140,24 @@ fn a_route_can_declare_the_query_method() {
 fn a_decorated_route_tells_whether_it_is_independent() {
     let (_, routes) = compile_with_routes(
         r#"import { stdout } from std.io;
+        import { Timer } from std.time;
         @Get("/quiet") share fn quiet(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }
-        @Get("/loud") share fn loud(): HTTPResponse { stdout.println("asked"); return HTTPResponse.from_text(200, "ok"); }"#,
+        @Get("/loud") share fn loud(): HTTPResponse { stdout.println("asked"); return HTTPResponse.from_text(200, "ok"); }
+        @Get("/waiting") share fn waiting(): HTTPResponse { Timer.sleep(1ms); return HTTPResponse.from_text(200, "ok"); }"#,
         SERVE,
     )
-    .expect("both routes compile");
+    .expect("the routes compile");
     let independent = |path: &str| {
         let route = (routes.iter())
             .find(|route| route.label.contains(path))
             .unwrap_or_else(|| panic!("no `{path}` in {routes:?}"));
         route.obstacles.is_empty()
     };
-    assert_eq!(routes.len(), 2);
-    assert!(!independent("/loud"));
+    assert_eq!(routes.len(), 3);
+    assert!(!independent("/waiting"));
     assert!(independent("/quiet"), "{routes:?}");
+    // A whole line is written at once, from any thread.
+    assert!(independent("/loud"), "{routes:?}");
 }
 
 #[test]

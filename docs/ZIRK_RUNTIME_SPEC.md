@@ -135,7 +135,7 @@ enable the still-gated completion combinators.
 `Timer.ticker` resources provide the delivered timer operations. General detachment and source-level aggregation/select combinators
 remain unavailable.
 
-Each executor admits at most 4,096 nonterminal tasks and 4,096 active timer
+Each executor admits at most 24,576 nonterminal tasks and 24,576 active timer
 registrations. Generated Zirk calls use status-bearing runtime ABIs and lower
 saturation to catchable `TaskCapacityError` or `TimerCapacityError` values; the
 ABI does not encode failure as a task ID. `Timer.after/every` reserve task and
