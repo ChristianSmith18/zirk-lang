@@ -9,13 +9,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, JSON_NAME_SHIFT, LIST_ELEMENT_BOXED,
     LIST_ELEMENT_UNKNOWN, NULLABLE_POINTER_FIELD_BIT, REDACTED, UNLISTED_FIELD_BIT,
 };
 
+use zirk_runtime_core::heap_abi;
 use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;
 
 use crate::ordered::TemporaryRoots;
@@ -156,20 +157,61 @@ fn with_body_of<R>(
     if descriptor == object_descriptor() {
         return Some(f(unsafe { &mut *object_body(object) }));
     }
+    let empty = |sealed| ObjectBody {
+        properties: Vec::new(),
+        sealed,
+    };
     let mut sidecars = lock_properties_of(object);
     if !create {
-        return sidecars.get_mut(&(object as usize)).map(f);
+        return match sidecars.get_mut(&(object as usize)) {
+            Some(body) => Some(f(body)),
+            // Sealed before anything was added: what it has is known.
+            None => is_sealed_alone(descriptor, object).then(|| f(&mut empty(true))),
+        };
     }
     // Every object of a part has the same bit, written once for all of them.
+    // It goes before the read of the seal: see `seal`.
     if !may_have_properties(object) {
-        CLASS_PROPERTY_OWNERS.fetch_or(owner_bit(object as usize), Ordering::Relaxed);
+        CLASS_PROPERTY_OWNERS.fetch_or(owner_bit(object as usize), Ordering::SeqCst);
     }
     Some(f(sidecars.entry(object as usize).or_insert_with(|| {
-        ObjectBody {
-            properties: Vec::new(),
-            sealed: false,
-        }
+        empty(is_sealed_alone(descriptor, object))
     })))
+}
+
+/// The byte of a class instance's header that says it is sealed. A `String`
+/// has something else there, and is not an instance.
+///
+/// # Safety
+///
+/// `object` is a live allocation of the collector.
+unsafe fn seal_mark<'a>(object: *mut c_void) -> &'a AtomicU8 {
+    // SAFETY: inside the header, and every access to it is atomic.
+    unsafe { AtomicU8::from_ptr(object.cast::<u8>().add(heap_abi::OBJECT_SEALED as usize)) }
+}
+
+/// Whether `object` was sealed with no entry in [`CLASS_PROPERTIES`] for it.
+fn is_sealed_alone(descriptor: *mut c_void, object: *mut c_void) -> bool {
+    descriptor != crate::collector::string_descriptor()
+        && unsafe { seal_mark(object) }.load(Ordering::SeqCst) != 0
+}
+
+/// Closes the key set of `object`. An instance without added properties, which
+/// is nearly every one, takes no entry of [`CLASS_PROPERTIES`] for it: a server
+/// seals what each of its handlers returns.
+fn seal(descriptor: *mut c_void, object: *mut c_void) {
+    if descriptor == object_descriptor() || descriptor == crate::collector::string_descriptor() {
+        with_body_of(descriptor, object, true, |body| body.sealed = true);
+        return;
+    }
+    unsafe { seal_mark(object) }.store(1, Ordering::SeqCst);
+    // A thread that adds the first property marks its part and then reads the
+    // seal, so one of the two sees what the other wrote.
+    if CLASS_PROPERTY_OWNERS.load(Ordering::SeqCst) & owner_bit(object as usize) != 0
+        && let Some(body) = lock_properties_of(object).get_mut(&(object as usize))
+    {
+        body.sealed = true;
+    }
 }
 
 struct DynamicValueBody {
@@ -2208,9 +2250,11 @@ pub extern "C" fn zirk_rt_object_remove(object: *mut c_void, key: *mut c_void) -
 /// Seal the object's current key set. Repeated calls are idempotent.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_object_seal(object: *mut c_void) -> i32 {
-    with_body(object, true, |body| body.sealed = true)
-        .map(|()| 0)
-        .unwrap_or(-1)
+    let Some(descriptor) = managed_descriptor(object) else {
+        return -1;
+    };
+    seal(descriptor, object);
+    0
 }
 
 /// Validate required property tags and seal the current key set atomically.
@@ -2233,12 +2277,11 @@ pub unsafe extern "C" fn zirk_rt_object_conform(
         return -1;
     }
     let descriptor = managed_descriptor(object);
-    if descriptor.is_some_and(|descriptor| descriptor_implements_contract(descriptor, contract)) {
-        return with_body(object, true, |body| {
-            body.sealed = true;
-            0
-        })
-        .unwrap_or(-1);
+    if let Some(descriptor) = descriptor
+        && descriptor_implements_contract(descriptor, contract)
+    {
+        seal(descriptor, object);
+        return 0;
     }
     with_body(object, true, |body| {
         for index in 0..count {
@@ -2683,6 +2726,37 @@ mod tests {
             owner_bit(kept as usize)
         );
         assert_eq!(zirk_rt_object_length(kept), 1);
+        crate::collector::test_support::reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_sealed_instance_without_properties_takes_no_sidecar() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::test_support::reset_state_for_tests();
+        crate::collector::test_support::set_threshold_for_tests(usize::MAX / 2);
+        let descriptor = crate::collector::descriptor_with_fields_for_tests(&[]);
+        let instance = || unsafe {
+            let owner = crate::memory::zirk_rt_alloc(crate::collector::HEADER_BYTES, WORD);
+            (owner as *mut *mut c_void).write(descriptor.as_ptr() as *mut c_void);
+            owner
+        };
+        let size = crate::collector::HEADER_BYTES;
+        let (sealed, filled) = (instance(), instance());
+        assert_eq!(zirk_rt_object_seal(sealed), 0);
+        assert_eq!(zirk_rt_object_seal(sealed), 0);
+        assert_eq!(CLASS_PROPERTY_OWNERS.load(Ordering::Relaxed), 0);
+        assert_eq!(unsafe { crate::collector::object_size(sealed) }, size);
+        // It answers as one with an entry.
+        assert_eq!(zirk_rt_object_remove(sealed, key("name")), 2);
+        assert_eq!(zirk_rt_object_length(sealed), 0);
+        assert_eq!(zirk_rt_object_set(sealed, key("name"), boxed_i64(7, 1)), 1);
+        assert_eq!(zirk_rt_object_length(sealed), 0);
+        // One that already had properties keeps them and takes no more.
+        assert_eq!(zirk_rt_object_set(filled, key("name"), boxed_i64(7, 1)), 0);
+        assert_eq!(zirk_rt_object_seal(filled), 0);
+        assert_eq!(zirk_rt_object_set(filled, key("other"), boxed_i64(7, 1)), 1);
+        assert_eq!(zirk_rt_object_set(filled, key("name"), boxed_i64(7, 2)), 0);
+        assert_eq!(zirk_rt_object_length(filled), 1);
         crate::collector::test_support::reset_state_for_tests();
     }
 
