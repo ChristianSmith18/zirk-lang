@@ -169,8 +169,10 @@ fn with_body_of<R>(
             None => is_sealed_alone(descriptor, object).then(|| f(&mut empty(true))),
         };
     }
-    // Every object of a part has the same bit, written once for all of them.
-    // It goes before the read of the seal: see `seal`.
+    // Every object of a part has the same bit, written once for all of them. It
+    // goes before the read of the seal, and both under the lock of the part:
+    // `seal` counts on it. Once its mark is written, it either sees the bit and
+    // waits here for the entry, or the entry made here sees the mark.
     if !may_have_properties(object) {
         CLASS_PROPERTY_OWNERS.fetch_or(owner_bit(object as usize), Ordering::SeqCst);
     }
@@ -205,8 +207,9 @@ fn seal(descriptor: *mut c_void, object: *mut c_void) {
         return;
     }
     unsafe { seal_mark(object) }.store(1, Ordering::SeqCst);
-    // A thread that adds the first property marks its part and then reads the
-    // seal, so one of the two sees what the other wrote.
+    // A thread that adds the first property sets the bit and then reads the
+    // mark, with the lock of the part, so one of the two sees what the other
+    // wrote. If it is this one, the lock waits until the entry is there.
     if CLASS_PROPERTY_OWNERS.load(Ordering::SeqCst) & owner_bit(object as usize) != 0
         && let Some(body) = lock_properties_of(object).get_mut(&(object as usize))
     {
@@ -2757,6 +2760,75 @@ mod tests {
         assert_eq!(zirk_rt_object_set(filled, key("other"), boxed_i64(7, 1)), 1);
         assert_eq!(zirk_rt_object_set(filled, key("name"), boxed_i64(7, 2)), 0);
         assert_eq!(zirk_rt_object_length(filled), 1);
+        crate::collector::test_support::reset_state_for_tests();
+    }
+
+    /// A new instance of a class without fields, with `descriptor`.
+    fn plain_instance(descriptor: &[usize]) -> *mut c_void {
+        unsafe {
+            let owner = crate::memory::zirk_rt_alloc(crate::collector::HEADER_BYTES, WORD);
+            (owner as *mut *mut c_void).write(descriptor.as_ptr() as *mut c_void);
+            owner
+        }
+    }
+
+    #[test]
+    fn neither_a_clone_nor_a_reused_slot_is_sealed() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::test_support::reset_state_for_tests();
+        crate::collector::test_support::set_threshold_for_tests(usize::MAX / 2);
+        let descriptor = crate::collector::descriptor_with_fields_for_tests(&[]);
+        let sealed = plain_instance(&descriptor);
+        assert_eq!(zirk_rt_object_seal(sealed), 0);
+        let copy = unsafe { crate::clone::zirk_rt_clone(sealed) };
+        assert_ne!(copy, sealed);
+        assert_eq!(zirk_rt_object_set(copy, key("name"), boxed_i64(7, 1)), 0);
+        assert_eq!(zirk_rt_object_set(sealed, key("name"), boxed_i64(7, 1)), 1);
+
+        // Nothing holds the sealed ones, so their slots are given out again.
+        let old = (0..2_000)
+            .map(|_| {
+                let object = plain_instance(&descriptor);
+                assert_eq!(zirk_rt_object_seal(object), 0);
+                object as usize
+            })
+            .collect::<std::collections::HashSet<_>>();
+        crate::collector::test_support::collect_for_tests();
+        let reused = (0..4_000)
+            .map(|_| plain_instance(&descriptor))
+            .filter(|object| old.contains(&(*object as usize)))
+            .inspect(|object| assert_eq!(unsafe { seal_mark(*object) }.load(Ordering::SeqCst), 0))
+            .count();
+        assert!(reused > 0);
+        crate::collector::test_support::reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_seal_holds_against_a_first_property_added_at_the_same_time() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::test_support::reset_state_for_tests();
+        crate::collector::test_support::set_threshold_for_tests(usize::MAX / 2);
+        let descriptor = crate::collector::descriptor_with_fields_for_tests(&[]);
+        let (name, other) = (key("name"), key("other"));
+        let value = boxed_i64(7, 1);
+        for _ in 0..2_000 {
+            let object = plain_instance(&descriptor);
+            let start = std::sync::Barrier::new(2);
+            let (object_at, name_at, value_at) = (object as usize, name as usize, value as usize);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    let descriptor = unsafe { crate::collector::object_descriptor(object_at as _) };
+                    seal(descriptor, object_at as *mut c_void);
+                });
+                start.wait();
+                let added = zirk_rt_object_set(object, name_at as _, value_at as _);
+                assert!(added == 0 || added == 1);
+            });
+            assert_eq!(zirk_rt_object_set(object, other, value), 1);
+            // The next one starts with no part marked.
+            reset_class_properties_for_tests();
+        }
         crate::collector::test_support::reset_state_for_tests();
     }
 
