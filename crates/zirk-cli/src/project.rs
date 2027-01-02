@@ -97,6 +97,7 @@ pub struct ManifestSpans {
     pub dependencies: BTreeMap<String, ManifestSpan>,
     pub dev_dependencies: BTreeMap<String, ManifestSpan>,
     pub globals: BTreeMap<String, ManifestSpan>,
+    pub native: BTreeMap<String, ManifestSpan>,
     pub requirements: BTreeMap<Capability, ManifestSpan>,
     pub source_roots: Vec<ManifestSpan>,
     pub build_targets: Vec<ManifestSpan>,
@@ -145,6 +146,8 @@ pub struct ProjectManifest {
     pub dependencies: BTreeMap<String, Dependency>,
     pub dev_dependencies: BTreeMap<String, Dependency>,
     pub globals: BTreeMap<String, GlobalVariable>,
+    /// The C files of each library of `native`, in their written order.
+    pub native: BTreeMap<String, Vec<PathBuf>>,
     pub requires: std::collections::BTreeSet<Capability>,
     /// The exact resources that `requires` names, which the program asks for
     /// when it starts. Their capabilities are in `requires` too.
@@ -1586,13 +1589,22 @@ pub(crate) fn covered_sources(root: &Path, manifest: &ProjectManifest) -> Vec<Pa
         .collect()
 }
 
-/// Returns the deterministic SHA-256 of a package's manifest, its entry, and its
-/// configured source roots, after [`SOURCE_HASH_PREFIX`].
+/// Returns the deterministic SHA-256 of a package's manifest, its entry, its
+/// configured source roots, and the files of its C libraries, after [`SOURCE_HASH_PREFIX`].
 /// Paths and bytes are length-delimited so different source trees cannot
 /// collide by concatenation. Manifest and lock metadata are checked separately.
 pub fn package_integrity_hash(
     root: &Path,
     manifest: &ProjectManifest,
+) -> Result<String, ProjectError> {
+    package_integrity_hash_with(root, manifest, &crate::c_sources::read(root, manifest)?)
+}
+
+/// [`package_integrity_hash`] with the files of C that were read already.
+pub(crate) fn package_integrity_hash_with(
+    root: &Path,
+    manifest: &ProjectManifest,
+    c_files: &crate::c_sources::Files,
 ) -> Result<String, ProjectError> {
     fn collect(
         directory: &Path,
@@ -1674,6 +1686,12 @@ pub fn package_integrity_hash(
     files.dedup();
     let mut hasher = Sha256::new();
     hasher.update(b"zirk-package-v2\0");
+    let mut add = |name: &str, bytes: &[u8]| {
+        hasher.update((name.len() as u64).to_be_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
     for path in files {
         let relative = path
             .strip_prefix(&canonical_root)
@@ -1685,10 +1703,10 @@ pub fn package_integrity_hash(
         let bytes = std::fs::read(&path).map_err(|error| {
             ProjectError(format!("could not read `{}`: {error}", path.display()))
         })?;
-        hasher.update((relative.len() as u64).to_be_bytes());
-        hasher.update(relative.as_bytes());
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
+        add(&relative, &bytes);
+    }
+    for (name, bytes) in c_files {
+        add(name, bytes);
     }
     Ok(format!("{SOURCE_HASH_PREFIX}{:x}", hasher.finalize()))
 }

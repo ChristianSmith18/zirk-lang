@@ -802,6 +802,7 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
             process_execute,
             process_shell,
             native_call,
+            native_libraries,
         } = scopes;
         for (capability, values) in [
             ("filesystem.read", filesystem_read),
@@ -833,6 +834,9 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
         }
         if *native_call {
             add("native.call", "native functions".into());
+        }
+        for library in native_libraries {
+            add("native.call", format!("C library \"{library}\""));
         }
         if *network_inspect_interfaces {
             add("network.inspect_interfaces", "network interfaces".into());
@@ -1155,6 +1159,7 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         dependencies: BTreeMap::new(),
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
+        native: BTreeMap::new(),
         requires: BTreeSet::new(),
         resources: BTreeMap::new(),
         spans: Default::default(),
@@ -1648,11 +1653,12 @@ mod tests {
             process_execute: one("l"),
             process_shell: one("m"),
             native_call: true,
+            native_libraries: ["prices".into()].into(),
         };
         let mut scopes = PermissionScopes::default();
         *scopes.of_mut(APPLICATION_REQUESTER) = resources;
         let entries = scope_entries(&scopes);
-        assert_eq!(entries.len(), 18);
+        assert_eq!(entries.len(), 19);
         assert!(entries.iter().any(|entry| {
             entry.capability == "network.udp.send"
                 && entry.resource == "udp://255.255.255.255:3 [broadcast]"

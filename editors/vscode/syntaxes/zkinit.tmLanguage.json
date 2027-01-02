@@ -26,7 +26,7 @@
       "patterns": [
         {
           "name": "keyword.control.section.zirk-init",
-          "match": "(?m)^\\s*(project|build_targets|dependencies|dev_dependencies|globals|requires)\\b"
+          "match": "(?m)^\\s*(project|build_targets|dependencies|dev_dependencies|globals|native|requires)\\b"
         },
         {
           "name": "keyword.control.section.zirk-init",
@@ -36,11 +36,11 @@
     },
     "keys": {
       "name": "variable.other.key.zirk-init",
-      "match": "\\b(name|version|type|entry|root|authors|description|license|default|from|readonly|rev|integrity|path|registry|git|source|url)\\b(?=\\s*:)"
+      "match": "\\b(name|version|type|entry|root|authors|description|license|default|from|readonly|rev|integrity|path|registry|git|source|sources|url)\\b(?=\\s*:)"
     },
     "capabilities": {
       "name": "support.constant.capability.zirk-init",
-      "match": "\\b(filesystem\\.(read|write)|network\\.(connect|listen|inspect_interfaces)|network\\.udp\\.(send|listen)|network\\.local\\.(connect|listen)|environment\\.(read|list_names)|secrets\\.read|process\\.(execute|shell))\\b"
+      "match": "\\b(filesystem\\.(read|write)|network\\.(connect|listen|inspect_interfaces)|network\\.udp\\.(send|listen)|network\\.local\\.(connect|listen)|environment\\.(read|list_names)|secrets\\.read|process\\.(execute|shell)|native\\.call)\\b"
     },
     "builtin-types": {
       "patterns": [

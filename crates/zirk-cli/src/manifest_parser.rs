@@ -107,6 +107,8 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     let mut globals = BTreeMap::new();
     let mut global_spans = BTreeMap::new();
     let mut globals_section_span = None;
+    let mut native = BTreeMap::new();
+    let mut native_spans = BTreeMap::new();
     let mut requirements = BTreeSet::new();
     let mut requirement_spans = BTreeMap::new();
     let mut resources = BTreeMap::<Capability, BTreeSet<String>>::new();
@@ -196,6 +198,14 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
                     let global = parse_global(&parser, &member)?;
                     global_spans.insert(member.key.clone(), member.key_span);
                     globals.insert(member.key, global);
+                }
+            }
+            "native" => {
+                parser.unique_section(&mut seen, &section, section_span)?;
+                for member in parser.object()? {
+                    let sources = parse_native_library(&parser, &member)?;
+                    native_spans.insert(member.key.clone(), member.key_span);
+                    native.insert(member.key, sources);
                 }
             }
             "requires" => {
@@ -379,6 +389,16 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
             }),
     )?;
 
+    if kind == ProjectKind::Package
+        && !requirements.contains(&Capability::NativeCall)
+        && let Some(span) = native_spans.values().next()
+    {
+        return Err(parser.error_at(
+            *span,
+            "a package with a C library must say `requires { native.call; }`",
+        ));
+    }
+
     if source_roots.is_empty() {
         source_roots.push(PathBuf::from("src"));
     }
@@ -398,6 +418,7 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         dependencies: dependency_spans,
         dev_dependencies: dev_dependency_spans,
         globals: global_spans,
+        native: native_spans,
         requirements: requirement_spans,
         source_roots: source_spans,
         build_targets: build_target_spans,
@@ -416,6 +437,7 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         dependencies,
         dev_dependencies,
         globals,
+        native,
         requires: requirements,
         resources,
         spans,
@@ -498,6 +520,19 @@ pub fn format_manifest(manifest: &ProjectManifest) -> String {
                 output.push_str("        readonly: true;\n");
             }
             output.push_str("    }\n");
+        }
+        output.push_str("}\n");
+    }
+    if !manifest.native.is_empty() {
+        output.push_str("\nnative {\n");
+        for (name, sources) in &manifest.native {
+            let sources: Vec<_> = (sources.iter())
+                .map(|source| quote(&source.to_string_lossy()))
+                .collect();
+            output.push_str(&format!(
+                "    {name}: {{ sources: [{}]; }}\n",
+                sources.join(", ")
+            ));
         }
         output.push_str("}\n");
     }
@@ -735,6 +770,74 @@ fn parse_source_locator(
         return Ok(DependencySource::Vendored(PathBuf::from(path)));
     }
     Err(parser.error_at(span, format!("unsupported dependency source `{locator}`")))
+}
+
+/// The C files of one library of `native`.
+fn parse_native_library(parser: &Parser, member: &Member) -> Result<Vec<PathBuf>, ProjectError> {
+    // The name is shown in the question of its permission.
+    let mut letters = member.key.bytes();
+    if !letters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        || !letters.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(parser.error_at(
+            member.key_span,
+            "the name of a C library must be letters, digits, `_` and `-`, and start with a letter",
+        ));
+    }
+    let Value::Object(fields) = &member.value else {
+        return Err(parser.error_at(
+            member.key_span,
+            "a C library must name its files, such as `{ sources: [\"native/prices.c\"]; }`",
+        ));
+    };
+    let mut sources = Vec::new();
+    for field in fields {
+        if field.key != "sources" {
+            return Err(parser.error_at(
+                field.key_span,
+                format!("unknown C library field `{}`", field.key),
+            ));
+        }
+        let Value::Array(files) = &field.value else {
+            return Err(parser.error_at(field.key_span, "`sources` must be an array"));
+        };
+        for file in files {
+            let Value::String(file) = file else {
+                return Err(parser.error_at(field.key_span, "`sources` must contain only strings"));
+            };
+            validate_relative_path(file, "C source", field.key_span)?;
+            // One way to write each path, the same on every system.
+            if file.contains('\\')
+                || file.chars().any(char::is_control)
+                || file.split('/').any(|part| matches!(part, "" | "."))
+            {
+                return Err(parser.error_at(
+                    field.key_span,
+                    format!("the C source `{file}` must be written as `folder/file.c`"),
+                ));
+            }
+            if !file.ends_with(".c") {
+                return Err(parser.error_at(
+                    field.key_span,
+                    format!("the C source `{file}` must end in `.c`"),
+                ));
+            }
+            let file = PathBuf::from(file);
+            if sources.contains(&file) {
+                return Err(parser.error_at(
+                    field.key_span,
+                    format!("duplicate C source `{}`", file.display()),
+                ));
+            }
+            sources.push(file);
+        }
+    }
+    if sources.is_empty() {
+        return Err(parser.error_at(member.key_span, "a C library needs at least one source"));
+    }
+    Ok(sources)
 }
 
 fn parse_global(parser: &Parser, member: &Member) -> Result<GlobalVariable, ProjectError> {
@@ -1368,4 +1471,68 @@ pub(crate) fn section_layout(
         parser.cursor += 1;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    fn manifest(native: &str) -> Result<ProjectManifest, ProjectError> {
+        parse_manifest(&format!(
+            "project {{ name: \"shop\"; version: \"1.0.0\"; type: application; }}\n{native}"
+        ))
+    }
+
+    #[test]
+    fn names_the_files_of_each_c_library() {
+        let parsed = manifest(
+            "native { prices: { sources: [\"native/prices.c\", \"native/tax.c\"]; } zip: { sources: [\"zip/zip.c\"] } }",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.native["prices"],
+            [PathBuf::from("native/prices.c"), "native/tax.c".into()]
+        );
+        assert_eq!(parsed.native.len(), 2);
+        let again = parse_manifest(&format_manifest(&parsed)).unwrap();
+        assert_eq!(again.native, parsed.native);
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_c_file_of_the_project() {
+        for (native, problem) in [
+            ("prices: { sources: [\"../prices.c\"] }", "project-relative"),
+            (
+                "prices: { sources: [\"/tmp/prices.c\"] }",
+                "project-relative",
+            ),
+            (
+                "prices: { sources: [\"native/./prices.c\"] }",
+                "folder/file.c",
+            ),
+            (
+                "prices: { sources: [\"native\\\\prices.c\"] }",
+                "folder/file.c",
+            ),
+            (
+                "prices: { sources: [\"native/prices.o\"] }",
+                "must end in `.c`",
+            ),
+            (
+                "prices: { sources: [\"a.c\", \"a.c\"] }",
+                "duplicate C source",
+            ),
+            ("prices: { sources: [] }", "at least one source"),
+            ("prices: { }", "at least one source"),
+            ("prices: \"native/prices.c\"", "must name its files"),
+            (
+                "prices: { sources: [\"a.c\"]; flags: [\"-O3\"] }",
+                "unknown C library field",
+            ),
+            ("\"a b\": { sources: [\"a.c\"] }", "name of a C library"),
+        ] {
+            let error = manifest(&format!("native {{ {native} }}")).unwrap_err();
+            assert!(error.0.contains(problem), "{native}: {error}");
+        }
+    }
 }

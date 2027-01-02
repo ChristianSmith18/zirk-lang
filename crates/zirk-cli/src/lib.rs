@@ -19,6 +19,11 @@ pub const VERSION: &str = concat!(
 pub mod approvals;
 pub mod build_record;
 pub mod bundled;
+#[cfg(feature = "backend")]
+mod c_library;
+#[cfg(feature = "backend")]
+mod c_object;
+mod c_sources;
 pub mod codes;
 mod contract_providers;
 #[cfg(feature = "backend")]

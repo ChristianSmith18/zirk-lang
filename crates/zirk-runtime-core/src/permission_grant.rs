@@ -93,6 +93,9 @@ pub struct ResourceScopes {
     pub process_shell: BTreeSet<String>,
     #[serde(default)]
     pub native_call: bool,
+    /// The C libraries of `native`, by name. `native_call` covers none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub native_libraries: BTreeSet<String>,
 }
 
 /// Extent recorded for an operation-specific filesystem approval.
@@ -532,6 +535,26 @@ fn hex_digit(value: u8) -> Option<u8> {
 /// whole, since a call cannot be confined to less.
 pub const NATIVE_RESOURCE: &str = "native functions";
 
+const LIBRARY_RESOURCE: &str = "C library ";
+
+/// What to tell with each question about C that is part of the program.
+pub const LIBRARY_WARNING: &str = "  Warning: C code is not limited by the other permissions. It can read files,\n           use the network and run programs.\n";
+
+/// The resource of a C library of `native`.
+pub fn library_resource(library: &str) -> String {
+    format!("{LIBRARY_RESOURCE}{library}")
+}
+
+/// The C library that `resource` names, if it is one.
+pub fn native_library<'a>(capability: &str, resource: &'a str) -> Option<&'a str> {
+    let name = (resource.strip_prefix(LIBRARY_RESOURCE)).filter(|_| capability == "native.call")?;
+    let valid = name.starts_with(|first: char| first.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    valid.then_some(name)
+}
+
 /// What the resource of `capability` has to be, for the capabilities whose
 /// resources can be written by hand without reaching the host. `None` when
 /// `resource` is written that way.
@@ -578,7 +601,10 @@ pub fn resource_problem(capability: &str, resource: &str) -> Option<&'static str
             resource == "all environment names",
             "`all environment names`",
         ),
-        "native.call" => (resource == NATIVE_RESOURCE, "`native functions`"),
+        "native.call" => (
+            resource == NATIVE_RESOURCE || native_library(capability, resource).is_some(),
+            "`native functions`, or `C library` and its name",
+        ),
         _ => (false, "nothing: it cannot be named before it is used"),
     };
     (!right).then_some(form)
@@ -621,6 +647,7 @@ mod tests {
             network_local_listen: ["npipe://./pipe/zirk".into()].into(),
             network_inspect_interfaces: true,
             native_call: true,
+            native_libraries: ["prices".into()].into(),
             ..ResourceScopes::default()
         }
     }
