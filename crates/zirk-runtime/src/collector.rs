@@ -525,6 +525,8 @@ mod heap {
         pub(super) threshold: usize,
         /// The configured floor `threshold` never drops below.
         pub(super) min_threshold: usize,
+        /// What the last collection left.
+        pub(super) survivors: usize,
         /// Stress mode: `threshold` stays at `min_threshold`, however much
         /// survives a collection.
         pub(super) fixed_threshold: bool,
@@ -539,6 +541,7 @@ mod heap {
                 live_bytes: 0,
                 threshold: super::default_threshold(),
                 min_threshold: super::default_threshold(),
+                survivors: 0,
                 fixed_threshold: super::stress_mode(),
                 space: super::AllocationSet::default(),
             }
@@ -801,13 +804,19 @@ fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
 /// Makes the next collection come sooner when less memory is left for the heap
 /// than when its threshold was set.
 pub(crate) fn make_room() {
-    let Some(memory) = crate::machine_memory::for_heap() else {
-        return;
-    };
+    if let Some(memory) = crate::machine_memory::for_heap() {
+        make_room_in(memory);
+    }
+}
+
+fn make_room_in(memory: usize) {
     with_heap(|heap| {
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
-            heap.threshold = heap.threshold.min(minimum.max(memory / 4));
+            // From what the last one left, so that asking again and again does
+            // not collect again until there is garbage.
+            let wanted = next_threshold(minimum, heap.survivors, Some(memory));
+            heap.threshold = heap.threshold.min(wanted);
         }
     });
 }
@@ -2046,6 +2055,7 @@ fn collect_with(walk_mutator_chains: bool) {
         let weak_cells = mark(walk_mutator_chains, &heap.space);
         clear_dead_weak_cells(&heap.space, &weak_cells);
         heap.live_bytes = sweep(&mut heap.space);
+        heap.survivors = heap.live_bytes;
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
             heap.threshold =
@@ -3984,6 +3994,24 @@ mod tests {
         assert!(is_managed_allocation(small));
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn setting_memory_aside_again_does_not_collect_again() {
+        let _guard = reset_state();
+        with_heap(|heap| {
+            heap.fixed_threshold = false;
+            heap.survivors = 100 << 20;
+            heap.live_bytes = 110 << 20;
+            heap.threshold = 300 << 20;
+        });
+        for _ in 0..3 {
+            make_room_in(1 << 20);
+            let (live, threshold) = with_heap(|heap| (heap.live_bytes, heap.threshold));
+            assert!(live < threshold, "{live} {threshold}");
+        }
+        with_heap(|heap| heap.live_bytes = 0);
         reset_state_for_tests();
     }
 
