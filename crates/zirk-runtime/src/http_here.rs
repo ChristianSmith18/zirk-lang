@@ -232,7 +232,8 @@ impl Here {
         };
         let client = request.client;
         request.client = self.client;
-        let deadline = Instant::now() + limit;
+        let started = Instant::now();
+        let deadline = started + limit;
         if way == Way::Here {
             crate::network_future::load::answered_here();
             JOINED.with_borrow_mut(|joined| match joined {
@@ -244,7 +245,9 @@ impl Here {
                     ));
                 }
             });
-            return Ok(run(&*self.handler, request, deadline));
+            let (response, ended) = run(&*self.handler, request, deadline);
+            crate::network_future::answer_time::here(ended - started);
+            return Ok(response);
         }
         match self.send_to_worker(request, place, deadline) {
             Ok(answer) => Ok(match tokio::time::timeout(limit, answer).await {
@@ -282,7 +285,7 @@ impl Here {
             }
             let joined = crate::collector::register_managed_mutator();
             JOINED.set(Some(joined));
-            let response = run(&*handler, request, deadline);
+            let (response, _) = run(&*handler, request, deadline);
             JOINED.take();
             let _ = sender.send(response);
         });
@@ -296,8 +299,13 @@ impl Here {
     }
 }
 
-/// Runs the handler on this thread, which has joined the collector.
-fn run(handler: &Handler, request: HttpRequestValues, deadline: Instant) -> HttpResponseValues {
+/// Runs the handler on this thread, which has joined the collector. Also tells
+/// when it ended.
+fn run(
+    handler: &Handler,
+    request: HttpRequestValues,
+    deadline: Instant,
+) -> (HttpResponseValues, Instant) {
     MATCHED.set(Some(Vec::new()));
     DEADLINE.set(Some(deadline));
     let response = catch_unwind(AssertUnwindSafe(|| handler(request)));
@@ -307,10 +315,11 @@ fn run(handler: &Handler, request: HttpRequestValues, deadline: Instant) -> Http
         crate::collector::clear_unwound_mutator_roots();
         crate::http_api::internal_server_error_response()
     });
-    if Instant::now() >= deadline {
-        crate::http_limits::handler_expired()
+    let ended = Instant::now();
+    if ended >= deadline {
+        (crate::http_limits::handler_expired(), ended)
     } else {
-        response
+        (response, ended)
     }
 }
 
