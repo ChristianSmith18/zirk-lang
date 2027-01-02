@@ -655,13 +655,48 @@ fn render_api_parameters(
         .map(|parameters| parameters.join(", "))
 }
 
+/// A type as a source writes it: the compiler describes `Fn(A) => B` as
+/// `(A) => B`, and `Tuple<A, B>` as `Tuple(A, B)`.
 pub(crate) fn api_type_syntax(ty: &str) -> String {
-    let trimmed = ty.trim();
-    if trimmed.starts_with('(') && trimmed.contains("=>") {
-        format!("Fn{trimmed}")
-    } else {
-        ty.to_owned()
+    let ends = closing_parentheses(ty);
+    let mut written = String::with_capacity(ty.len() + 2);
+    let mut angles = Vec::new();
+    for (at, character) in ty.char_indices() {
+        if let Some(&end) = ends.get(&at) {
+            if written.ends_with("Tuple") {
+                angles.push(end);
+                written.push('<');
+                continue;
+            }
+            let is_named =
+                (written.trim_end()).ends_with(|it: char| it == '_' || it.is_alphanumeric());
+            if !is_named && ty[end + 1..].trim_start().starts_with("=>") {
+                written.push_str("Fn");
+            }
+        }
+        written.push(if angles.contains(&at) { '>' } else { character });
     }
+    written
+}
+
+/// Where each parenthesis that opens in `ty` closes. What a literal has inside
+/// does not count.
+fn closing_parentheses(ty: &str) -> std::collections::HashMap<usize, usize> {
+    let mut closed = std::collections::HashMap::new();
+    let mut open = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, character) in ty.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => open.push(at),
+            ')' if !quoted => closed.extend(open.pop().map(|start| (start, at))),
+            _ => {}
+        }
+    }
+    closed
 }
 
 /// The value of a field that only the package can give.
@@ -730,6 +765,25 @@ fn api_throws_suffix(values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_are_written_as_a_source_has_them() {
+        for (described, written) in [
+            ("Int32", "Int32"),
+            ("(Int32) => Int32", "Fn(Int32) => Int32"),
+            ("Fn(Int32) => Int32", "Fn(Int32) => Int32"),
+            ("List<() => Void>", "List<Fn() => Void>"),
+            ("Fn ( Int32 ) => Int32", "Fn ( Int32 ) => Int32"),
+            (
+                "((Int32) => Int32, String) => Tuple(Int32, (String) => Void)",
+                "Fn(Fn(Int32) => Int32, String) => Tuple<Int32, Fn(String) => Void>",
+            ),
+            (r#""Tuple(" | ")""#, r#""Tuple(" | ")""#),
+            ("(Int32 | String)?", "(Int32 | String)?"),
+        ] {
+            assert_eq!(api_type_syntax(described), written);
+        }
+    }
 
     fn api(module_path: &[&str]) -> (PortableApi, PortableSourceMap) {
         let range = serde_json::json!({ "file": "acme.a/src/package.zrk", "start": 0, "end": 1 });
