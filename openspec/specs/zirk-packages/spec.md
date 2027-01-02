@@ -153,6 +153,16 @@ contain source modules that are loaded once each according to module rules.
 
 The native package manager SHALL support HTTPS v1 registry resolution, signed immutable publication, and yank/unyank metadata. Registry identity, package, version, artifact digest, and signing-key identity SHALL be verified against configured trust and lock data before `.zpkg` decoding. HTTPS redirects, credentials, body sizes, retries, and deadlines SHALL follow the v1 protocol contract. Staged publication SHALL remain unresolvable until a verified commit; retries SHALL use the same idempotency key and bytes. Yanking SHALL change registry metadata only, exclude a version from new resolution, and preserve an already verified lock with a warning.
 
+The signing credential SHALL be an unencrypted Ed25519 PKCS#8 key, version 1 or 2, as DER or as a single PEM block. Before any upload, the signature SHALL be verified with the trusted public key of the selected signing-key identity.
+
+#### Scenario: Publish with a key made by OpenSSL
+- **WHEN** the credential file is what `openssl genpkey -algorithm ed25519` writes and its public key is the trusted one
+- **THEN** the package is signed and published
+
+#### Scenario: Publish with a malformed or foreign key
+- **WHEN** the credential file is malformed, has a passphrase, or is not the key that the registry trusts
+- **THEN** publication stops before any upload and the error does not show the content of the file
+
 #### Scenario: Resolve a signed HTTPS artifact
 - **WHEN** a locked package is downloaded from its configured HTTPS registry
 - **THEN** identity, version, digest, key, signature, and schema are verified before decoding or cache commit

@@ -70,6 +70,10 @@ impl<'a> Scan<'a> {
             called_from_outside: _,
             // Rejected before code is generated.
             too_many_instances: _,
+            linked_apart: _,
+            // Read before this, to know which types are the same.
+            origins: _,
+            program_types,
             source_packages,
             requester,
             declared_permissions,
@@ -97,6 +101,7 @@ impl<'a> Scan<'a> {
         } = self.module;
         self.read(&(source_packages, requester, observes_liveness));
         self.read(declared_permissions);
+        self.read(program_types);
         self.read(&(project_globals, closures, objects, contracts, values));
         self.read(&(enums, union_types, pointer_types, channel_types));
         self.read(&(mutex_types, weak_types, native_slice_types));

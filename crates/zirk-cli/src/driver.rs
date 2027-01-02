@@ -376,6 +376,9 @@ fn finish(
     } else {
         zirk_ir::lower_with_packages(program, checked)
     };
+    if !portable_packages.is_empty() {
+        ir.origins = crate::program_types::origins(&ir, checked, sources, None);
+    }
     if let Err(error) = wire_portable_package_dependencies(&mut portable_packages) {
         sink.emit(
             Diagnostic::error(
@@ -473,6 +476,17 @@ fn finish(
         let packages = (portable_packages.iter_mut()).map(|package| &mut package.module);
         let mut modules: Vec<_> = std::iter::once(&mut ir).chain(packages).collect();
         zirk_ir::leave_out_uncalled_methods(&mut modules);
+    }
+
+    let mut packages: Vec<_> = (portable_packages.iter_mut())
+        .map(|package| (package.object_stem.as_str(), &mut package.module))
+        .collect();
+    if let Err(error) = crate::program_types::number(&mut ir, &mut packages) {
+        sink.emit(
+            Diagnostic::error(codes::PACKAGE_RESOLUTION, "could not join the packages")
+                .with_cause(error),
+        );
+        return Compilation::failed(sink);
     }
 
     // A malformed IR is a compiler bug, not a user error. It is reported as
@@ -1435,8 +1449,12 @@ pub(crate) fn load_portable_package_links(
             .map_err(|error| format!("portable API for `{package_name}` is invalid: {error}"))?;
         let manifest = crate::project::read_manifest(&package_root.join(".zkinit"))
             .map_err(|error| format!("manifest for `{package_name}` is invalid: {error}"))?;
-        if envelope.schema_version != zirk_package_core::PORTABLE_IR_SCHEMA_VERSION
-            || api.schema_version != 1
+        if envelope.schema_version != zirk_package_core::PORTABLE_IR_SCHEMA_VERSION {
+            return Err(format!(
+                "`{package_name}` was built with another version of Zirk; build the package again with this one"
+            ));
+        }
+        if api.schema_version != 1
             || envelope.package != *package_name
             || api.package != *package_name
             || envelope.version != api.version
@@ -1582,6 +1600,7 @@ pub(crate) fn wire_portable_package_imports(
     module: &mut zirk_ir::Module,
     packages: &[&PortablePackageLink],
 ) -> Result<(), String> {
+    crate::package_shapes::join(module, packages)?;
     let mut rewrite = BTreeMap::new();
     for package in packages {
         // A declaration whose name the program also uses is lowered here under
@@ -1645,6 +1664,7 @@ pub(crate) fn wire_portable_package_imports(
         let Some(link_symbol) = rewrite.get(&function.name) else {
             continue;
         };
+        crate::package_shapes::same_signature(module, function, packages, link_symbol)?;
         let parameters = function
             .params
             .iter()

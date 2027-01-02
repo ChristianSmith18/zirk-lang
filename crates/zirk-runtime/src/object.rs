@@ -1625,6 +1625,55 @@ pub unsafe extern "C" fn zirk_rt_register_array_elements(
     ARRAY_ELEMENT_COUNT.store(count, Ordering::Release);
 }
 
+/// Adds the lists of a package: `[number, tag, size]` of each one, with the
+/// number that its type has in the program.
+///
+/// # Safety
+///
+/// `elements` must point to `count` triples. Called before the first task.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_add_list_elements(elements: *const [usize; 3], count: usize) {
+    unsafe { add_elements(&LIST_ELEMENTS, &LIST_ELEMENT_COUNT, elements, count) };
+}
+
+/// [`zirk_rt_add_list_elements`] for the arrays of a package.
+///
+/// # Safety
+///
+/// The same.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_add_array_elements(elements: *const [usize; 3], count: usize) {
+    unsafe { add_elements(&ARRAY_ELEMENTS, &ARRAY_ELEMENT_COUNT, elements, count) };
+}
+
+unsafe fn add_elements(
+    table: &AtomicPtr<[usize; 2]>,
+    count: &AtomicUsize,
+    added: *const [usize; 3],
+    added_count: usize,
+) {
+    let known = table.load(Ordering::Acquire);
+    let mut all = if known.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: registration gave this many pairs.
+        unsafe { std::slice::from_raw_parts(known, count.load(Ordering::Acquire)) }.to_vec()
+    };
+    // SAFETY: the caller gives this many triples.
+    for &[number, tag, size] in unsafe { std::slice::from_raw_parts(added, added_count) } {
+        if all.len() <= number {
+            all.resize(number + 1, [LIST_ELEMENT_UNKNOWN as usize, 0]);
+        }
+        if all[number][0] == LIST_ELEMENT_UNKNOWN as usize {
+            all[number] = [tag, size];
+        }
+    }
+    let all = all.leak();
+    // The longer table goes first: who reads the old count stays inside it.
+    table.store(all.as_mut_ptr(), Ordering::Release);
+    count.store(all.len(), Ordering::Release);
+}
+
 fn array_element(id: u32) -> Option<(u32, usize)> {
     registered_element(&ARRAY_ELEMENTS, &ARRAY_ELEMENT_COUNT, id)
 }

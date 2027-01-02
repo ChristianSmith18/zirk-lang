@@ -86,6 +86,8 @@ pub struct TypedApiDeclaration {
     pub name: String,
     #[serde(default)]
     pub module_path: Vec<String>,
+    /// `private` for a type that its module does not share. It is here because
+    /// the shape of a shared one can depend on it.
     pub visibility: String,
     pub signature: String,
     pub type_parameters: Vec<TypedApiGenericParameter>,
@@ -99,11 +101,24 @@ pub struct TypedApiDeclaration {
     pub extends: Option<String>,
     #[serde(default)]
     pub implements: Vec<String>,
+    /// Every member in the order of the source, also the ones that only the
+    /// package can use: both decide how an object is laid out.
     pub members: Vec<TypedApiMember>,
+    /// The classes declared inside this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested: Vec<TypedApiDeclaration>,
     pub variants: Vec<TypedApiVariant>,
     pub documentation: Option<String>,
     pub source: PortableSourceRange,
     pub generated_by: Vec<String>,
+}
+
+impl TypedApiDeclaration {
+    /// This declaration and the ones inside it.
+    pub fn with_nested(&self) -> Vec<&Self> {
+        let nested = self.nested.iter().flat_map(Self::with_nested);
+        std::iter::once(self).chain(nested).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +128,16 @@ pub struct TypedApiGenericParameter {
     pub variance: String,
     pub constraints: Vec<String>,
     pub default: Option<String>,
+}
+
+impl TypedApiGenericParameter {
+    pub fn variance_prefix(&self) -> &'static str {
+        match self.variance.as_str() {
+            "in" => "in ",
+            "out" => "out ",
+            _ => "",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,12 +320,11 @@ pub fn generate_api_shims_with_origins(
         module.push_str(&"}\n".repeat(path.len()));
         let end = module.len() as u32;
         let mut origin_ids = declaration.generated_by.clone();
-        origin_ids.extend(
-            declaration
-                .members
-                .iter()
-                .flat_map(|member| member.generated_by.iter().cloned()),
-        );
+        for inside in declaration.with_nested() {
+            origin_ids.extend(inside.generated_by.iter().cloned());
+            let members = inside.members.iter();
+            origin_ids.extend(members.flat_map(|member| member.generated_by.iter().cloned()));
+        }
         origin_ids.sort();
         origin_ids.dedup();
         if !origin_ids.is_empty() {
@@ -358,6 +382,8 @@ fn render_api_declaration(
             out.push('\n');
         }
     }
+    let is_hidden = declaration.visibility != "public";
+    let share = if is_hidden { "" } else { "share " };
     match declaration.kind.as_str() {
         "function" => {
             let return_type = api_type_syntax(declaration.returns.as_deref().unwrap_or("Void"));
@@ -365,21 +391,25 @@ fn render_api_declaration(
                 "share fn {}{}({}): {}{} {}\n",
                 declaration.name,
                 api_generic_suffix(&declaration.type_parameters),
-                render_api_parameters(&declaration.parameters)?,
+                render_api_parameters(&declaration.parameters, false)?,
                 return_type,
                 api_throws_suffix(&declaration.throws),
                 function_body.unwrap_or_else(|| api_stub_body(&return_type)),
             ));
         }
         "class" | "abstract class" => {
-            let is_final = declaration.signature.starts_with("class final ");
-            let mut header = if is_final {
-                format!("final class {}", declaration.name)
-            } else if declaration.kind == "abstract class" {
-                format!("abstract class {}", declaration.name)
-            } else {
-                format!("class {}", declaration.name)
-            };
+            let modifiers = (declaration.signature.split("class").next()).unwrap_or_default();
+            let is_final = declaration.signature.contains("class final ");
+            let mut header = format!(
+                "{}{}class {}",
+                if is_final { "final " } else { "" },
+                match modifiers.trim() {
+                    "abstract" => "abstract ",
+                    "inner" => "inner ",
+                    _ => "",
+                },
+                declaration.name
+            );
             header.push_str(&api_generic_suffix(&declaration.type_parameters));
             if let Some(base) = &declaration.extends {
                 header.push_str(" extends ");
@@ -389,7 +419,10 @@ fn render_api_declaration(
                 header.push_str(" implements ");
                 header.push_str(&declaration.implements.join(", "));
             }
-            out.push_str(&format!("share {header} {{\n"));
+            out.push_str(&format!("{share}{header} {{\n"));
+            for nested in &declaration.nested {
+                out.push_str(&render_api_declaration(nested, None)?);
+            }
             let promoted: HashSet<&str> = declaration
                 .members
                 .iter()
@@ -399,6 +432,9 @@ fn render_api_declaration(
                 .map(|parameter| parameter.name.as_str())
                 .collect();
             for member in &declaration.members {
+                // What only the package uses, and the program just has to know.
+                let is_hidden = is_hidden || member.visibility != "public";
+                let parameters = || render_api_parameters(&member.parameters, is_hidden);
                 match member.kind.as_str() {
                     "field" => {
                         if promoted.contains(member.name.as_str()) {
@@ -406,7 +442,13 @@ fn render_api_declaration(
                         }
                         let ty = api_type_syntax(member.returns.as_deref().unwrap_or("Dynamic"));
                         let default = if member.has_default {
-                            let value = member.default_value.as_deref().ok_or_else(|| {
+                            let written = member.default_value.as_deref();
+                            // The package itself gives it its value.
+                            let has_constructor =
+                                (declaration.members.iter()).any(|it| it.kind == "constructor");
+                            let is_given = is_hidden || has_constructor && !member.is_static;
+                            let value = written.or(is_given.then_some(API_STUB_VALUE));
+                            let value = value.ok_or_else(|| {
                                 PackageError(format!(
                                     "public API default for field `{}.{}` is not a portable literal",
                                     declaration.name, member.name
@@ -438,7 +480,7 @@ fn render_api_declaration(
                         out.push_str(&format!(
                             "    {}construct({}){} {}\n",
                             api_visibility(&member.visibility),
-                            render_api_parameters(&member.parameters)?,
+                            parameters()?,
                             api_throws_suffix(&member.throws),
                             if only_promotes {
                                 "{}"
@@ -458,7 +500,7 @@ fn render_api_declaration(
                                 if member.is_final { "final " } else { "" },
                                 member.name,
                                 api_generic_suffix(&member.type_parameters),
-                                render_api_parameters(&member.parameters)?,
+                                parameters()?,
                                 return_type,
                                 api_throws_suffix(&member.throws),
                             ));
@@ -474,7 +516,7 @@ fn render_api_declaration(
                             if member.is_final { "final " } else { "" },
                             member.name,
                             api_generic_suffix(&member.type_parameters),
-                            render_api_parameters(&member.parameters)?,
+                            parameters()?,
                             return_type,
                             api_throws_suffix(&member.throws),
                             api_stub_body(&return_type),
@@ -492,7 +534,7 @@ fn render_api_declaration(
                 header.push_str(" implements ");
                 header.push_str(&declaration.implements.join(", "));
             }
-            out.push_str(&format!("share {header} {{\n"));
+            out.push_str(&format!("{share}{header} {{\n"));
             for member in &declaration.members {
                 match member.kind.as_str() {
                     "property" => out.push_str(&format!(
@@ -506,13 +548,18 @@ fn render_api_declaration(
                         let return_type =
                             api_type_syntax(member.returns.as_deref().unwrap_or("Void"));
                         out.push_str(&format!(
-                            "    {}{}{}({}): {}{};\n",
+                            "    {}{}{}({}): {}{}{}\n",
                             api_visibility(&member.visibility),
                             member.name,
                             api_generic_suffix(&member.type_parameters),
-                            render_api_parameters(&member.parameters)?,
+                            render_api_parameters(&member.parameters, is_hidden)?,
                             return_type,
                             api_throws_suffix(&member.throws),
+                            if member.has_default {
+                                format!(" {}", api_stub_body(&return_type))
+                            } else {
+                                ";".into()
+                            },
                         ));
                     }
                     _ => {}
@@ -522,14 +569,17 @@ fn render_api_declaration(
         }
         "enum" => {
             out.push_str(&format!(
-                "share enum {}{} {{\n",
+                "{share}enum {}{} {{\n",
                 declaration.name,
                 api_generic_suffix(&declaration.type_parameters)
             ));
             for variant in &declaration.variants {
                 out.push_str(&format!("    {}", variant.name));
                 if !variant.fields.is_empty() {
-                    out.push_str(&format!("({})", render_api_parameters(&variant.fields)?));
+                    out.push_str(&format!(
+                        "({})",
+                        render_api_parameters(&variant.fields, is_hidden)?
+                    ));
                 }
                 out.push_str(",\n");
             }
@@ -543,7 +593,7 @@ fn render_api_declaration(
                 ))
             })?;
             out.push_str(&format!(
-                "share type {}{} = {};\n",
+                "{share}type {}{} = {};\n",
                 declaration.name,
                 api_generic_suffix(&declaration.type_parameters),
                 target
@@ -558,11 +608,18 @@ fn render_api_declaration(
     Ok(out)
 }
 
-fn render_api_parameters(parameters: &[TypedApiParameter]) -> Result<String, PackageError> {
+fn render_api_parameters(
+    parameters: &[TypedApiParameter],
+    is_hidden: bool,
+) -> Result<String, PackageError> {
+    // Nobody outside relies on a default that cannot be written here, except a
+    // subclass, which has to give every argument.
+    let keeps_defaults =
+        !is_hidden || (parameters.iter()).all(|it| !it.has_default || it.default_value.is_some());
     parameters
         .iter()
         .map(|parameter| {
-            let default = if parameter.has_default {
+            let default = if parameter.has_default && keeps_defaults {
                 format!(
                     " = {}",
                     parameter.default_value.as_deref().ok_or_else(|| {
@@ -598,14 +655,52 @@ fn render_api_parameters(parameters: &[TypedApiParameter]) -> Result<String, Pac
         .map(|parameters| parameters.join(", "))
 }
 
+/// A type as a source writes it: the compiler describes `Fn(A) => B` as
+/// `(A) => B`, and `Tuple<A, B>` as `Tuple(A, B)`.
 pub(crate) fn api_type_syntax(ty: &str) -> String {
-    let trimmed = ty.trim();
-    if trimmed.starts_with('(') && trimmed.contains("=>") {
-        format!("Fn{trimmed}")
-    } else {
-        ty.to_owned()
+    let ends = closing_parentheses(ty);
+    let mut written = String::with_capacity(ty.len() + 2);
+    let mut angles = Vec::new();
+    for (at, character) in ty.char_indices() {
+        if let Some(&end) = ends.get(&at) {
+            if written.ends_with("Tuple") {
+                angles.push(end);
+                written.push('<');
+                continue;
+            }
+            let is_named =
+                (written.trim_end()).ends_with(|it: char| it == '_' || it.is_alphanumeric());
+            if !is_named && ty[end + 1..].trim_start().starts_with("=>") {
+                written.push_str("Fn");
+            }
+        }
+        written.push(if angles.contains(&at) { '>' } else { character });
     }
+    written
 }
+
+/// Where each parenthesis that opens in `ty` closes. What a literal has inside
+/// does not count.
+fn closing_parentheses(ty: &str) -> std::collections::HashMap<usize, usize> {
+    let mut closed = std::collections::HashMap::new();
+    let mut open = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, character) in ty.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => open.push(at),
+            ')' if !quoted => closed.extend(open.pop().map(|start| (start, at))),
+            _ => {}
+        }
+    }
+    closed
+}
+
+/// The value of a field that only the package can give.
+const API_STUB_VALUE: &str = "fatalError(\"unlinked package API stub\")";
 
 fn api_stub_body(return_type: &str) -> &'static str {
     if return_type == "Void" {
@@ -641,11 +736,7 @@ fn api_generic_suffix(parameters: &[TypedApiGenericParameter]) -> String {
         parameters
             .iter()
             .map(|parameter| {
-                let variance = match parameter.variance.as_str() {
-                    "out" => "out ",
-                    "in" => "in ",
-                    _ => "",
-                };
+                let variance = parameter.variance_prefix();
                 let constraints = if parameter.constraints.is_empty() {
                     String::new()
                 } else {
@@ -674,6 +765,25 @@ fn api_throws_suffix(values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_are_written_as_a_source_has_them() {
+        for (described, written) in [
+            ("Int32", "Int32"),
+            ("(Int32) => Int32", "Fn(Int32) => Int32"),
+            ("Fn(Int32) => Int32", "Fn(Int32) => Int32"),
+            ("List<() => Void>", "List<Fn() => Void>"),
+            ("Fn ( Int32 ) => Int32", "Fn ( Int32 ) => Int32"),
+            (
+                "((Int32) => Int32, String) => Tuple(Int32, (String) => Void)",
+                "Fn(Fn(Int32) => Int32, String) => Tuple<Int32, Fn(String) => Void>",
+            ),
+            (r#""Tuple(" | ")""#, r#""Tuple(" | ")""#),
+            ("(Int32 | String)?", "(Int32 | String)?"),
+        ] {
+            assert_eq!(api_type_syntax(described), written);
+        }
+    }
 
     fn api(module_path: &[&str]) -> (PortableApi, PortableSourceMap) {
         let range = serde_json::json!({ "file": "acme.a/src/package.zrk", "start": 0, "end": 1 });
