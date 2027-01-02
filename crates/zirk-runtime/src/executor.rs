@@ -2562,8 +2562,8 @@ fn complete_cancellation(exec: &mut Executor, task: TaskId) {
 /// Visits the roots in every live task's frame chain — registered with the
 /// collector for the duration of a run (design D4). Marking is idempotent, so
 /// visiting the running task's chain here as well as through `ACTIVE_FRAMES` is
-/// harmless.
-fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
+/// harmless. Tells how many tasks have not ended.
+fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) -> usize {
     with_exec(|exec| {
         for pending in &exec.pending_background_failures {
             if let Some(throwable) = pending.throwable {
@@ -2607,7 +2607,8 @@ fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
                 crate::collector::mark_frame_roots(frame, mark);
             }
         }
-    });
+        exec.active_tasks
+    })
 }
 
 /// A completed task can remain joinable while another task triggers a GC.
