@@ -46,11 +46,12 @@ const LEAST_STREAMS: usize = 256;
 const FOR_THE_PROGRAM: usize = 512;
 
 /// Requests that the HTTP/2 connections may hand over at the same time: as many
-/// as handlers, while there are tasks for them and for every connection.
-fn streams(limits: &Limits) -> usize {
+/// as handlers, while there are tasks for them and for every connection, and
+/// `memory` for what each one holds.
+fn streams(max_connections: usize, max_handlers: usize, memory: Option<usize>) -> usize {
     let free = crate::task::MAX_ACTIVE_TASKS - FOR_THE_PROGRAM;
-    let for_streams = free.saturating_sub(2 * limits.max_connections) / 2;
-    limits.max_handlers.min(for_streams).max(LEAST_STREAMS)
+    let for_streams = free.saturating_sub(2 * max_connections) / 2;
+    that_fit(max_handlers.min(for_streams).max(LEAST_STREAMS), memory)
 }
 
 /// The tasks of every connection fit, whatever the server asks for.
@@ -273,16 +274,46 @@ fn allow_open_files() {
     }
 }
 
-/// Linux may back any large region with pages of 2 MB, which fill at the first
-/// touch. A server with many connections touches a little of everything, so a
-/// third of its memory would hold nothing.
-fn use_small_pages() {
+/// Keeps close to what a server uses at each moment. Many clients that arrive
+/// together would otherwise leave a container without memory, which ends it.
+fn hold_little_memory() {
+    // Linux may back any large region with pages of 2 MB, which fill at the
+    // first touch. A server with many connections touches a little of
+    // everything, so a third of its memory would hold nothing.
     // SAFETY: the call takes numbers alone. If the system refuses, the server
     // goes on as it was.
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
+    // The allocator waits 10 ms before it gives back what is free, in which a
+    // server answers hundreds of requests.
+    #[cfg(target_env = "musl")]
+    {
+        unsafe extern "C" {
+            fn mi_option_set(option: libc::c_int, value: libc::c_long);
+        }
+        const PURGE_DELAY: libc::c_int = 15;
+        // SAFETY: the library of this program's allocator has the function, and
+        // the option is a number of milliseconds.
+        unsafe { mi_option_set(PURGE_DELAY, 1) };
+    }
+}
+
+/// What one client takes at most while it waits for an answer: its buffers, a
+/// task and what the system keeps of its socket.
+const BYTES_PER_CONNECTION: usize = 58 * 1024;
+
+/// What is left for the program itself.
+const BYTES_OF_PROGRAM: usize = 24 * 1024 * 1024;
+
+/// The connections that fit in `memory`, when the system says how much there is.
+/// The next clients wait to be accepted instead of ending the program.
+fn that_fit(connections: usize, memory: Option<usize>) -> usize {
+    let most = memory.map_or(usize::MAX, |memory| {
+        memory.saturating_sub(BYTES_OF_PROGRAM) / BYTES_PER_CONNECTION
+    });
+    connections.min(most.max(1))
 }
 
 /// Admits and serves connections until the admission bound, a shutdown request
@@ -299,8 +330,12 @@ where
     H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
 {
     allow_open_files();
-    use_small_pages();
+    hold_little_memory();
+    let memory = crate::machine_memory::bytes();
+    // From what was asked for, because fewer connections leave tasks for more.
+    let streams = streams(limits.max_connections, limits.max_handlers, memory);
     let limits = &Limits {
+        max_connections: that_fit(limits.max_connections, memory),
         server: limits.server.sharing(limits.max_handlers),
         ..*limits
     };
@@ -319,7 +354,7 @@ where
     let reuse = limits.reuse.then(|| Reuse {
         budget: Arc::clone(&budget),
         phase: phase_updates,
-        streams: Arc::new(Semaphore::new(streams(limits))),
+        streams: Arc::new(Semaphore::new(streams)),
         bodies: crate::http_body_memory::BodyMemory::new(&limits.server),
         here: limits.shared.then(|| {
             crate::http_here::Here::new(
@@ -629,6 +664,21 @@ mod tests {
             }
             result.lock().unwrap().take().unwrap()
         })
+    }
+
+    #[test]
+    fn a_small_container_holds_fewer_connections() {
+        let mib = 1024 * 1024;
+        assert_eq!(that_fit(8_000, None), 8_000);
+        assert_eq!(that_fit(8_000, Some(512 * mib)), 8_000);
+        assert_eq!(that_fit(8_000, Some(256 * mib)), 4_096);
+        assert_eq!(that_fit(8_000, Some(128 * mib)), 1_836);
+        assert_eq!(that_fit(100, Some(256 * mib)), 100);
+        assert_eq!(that_fit(8_000, Some(1)), 1);
+        // Nor does it take more HTTP/2 requests because of that.
+        let streams = [64, 256, 512, 4096].map(|memory| streams(8_000, 8_000, Some(memory * mib)));
+        assert!(streams.is_sorted(), "{streams:?}");
+        assert_eq!(streams[0], that_fit(8_000, Some(64 * mib)));
     }
 
     #[test]
