@@ -136,6 +136,16 @@ processors SHALL answer on all of them.
 - **WHEN** a middleware changes an object that requests share
 - **THEN** every request is answered from the thread of the program
 
+### Requirement: A server keeps thousands of connections open
+A server SHALL keep up to 8,000 connections open, and as many handlers in
+progress, without configuration. `max_connections` and `max_handler_tasks` SHALL
+accept up to 8,000. A connection beyond the limit SHALL wait until another one
+ends, and MUST NOT stop the ones that are open.
+
+#### Scenario: Requests that wait
+- **WHEN** 4,000 clients ask at once for a route that waits 50 milliseconds
+- **THEN** every one gets its answer, and the waits run at the same time
+
 ### Requirement: A route can receive a form while it arrives
 
 `HTTPRouter.route_upload` SHALL give its handler the parts of a `multipart/form-data` body one after the other, with a limit of its own, and ask the client for no more than the handler reads. Middleware and steps MUST run before any of the body is received. The client SHALL have 30 seconds to send something and a least average of 1 KiB per second, and the time of the handler MUST NOT count while it waits for the client.

@@ -130,11 +130,11 @@ behavior belong in packages built on this module.
 > else. These methods, and those that take an `HTTPServerControl`, keep an
 > HTTP/1.1 connection open for further requests; see
 > [Kept connections](#kept-connections). The finite methods answer one request
-> per connection. Without `HTTPServerOptions`, at most 1024
-> connections are open, up to 1024 handlers are in progress at once, a peer has 10 seconds to send
+> per connection. Without `HTTPServerOptions`, at most 8000
+> connections are open, up to 8000 handlers are in progress at once, a peer has 10 seconds to send
 > its request headers, and a shutdown drains for 30 seconds. The `forever`
 > methods take `options:` to change this, except `max_requests`, which does not
-> apply to them. `max_connections` and `max_handler_tasks` go up to 1024; HTTP/3
+> apply to them. `max_connections` and `max_handler_tasks` go up to 8000; HTTP/3
 > takes up to 256 connections. Handlers may
 > interleave wherever they suspend, including when they share captured mutable
 > state; set `max_handler_tasks: 1` to run one handler at a time.

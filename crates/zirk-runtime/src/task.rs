@@ -14,8 +14,9 @@ use std::any::Any;
 use crate::collector::FrameChain;
 use crate::context::TaskContext;
 
-/// Maximum number of non-terminal tasks admitted by one executor.
-pub const MAX_ACTIVE_TASKS: usize = 4096;
+/// Maximum number of non-terminal tasks admitted by one executor. Each one has a
+/// stack, which takes two of the 65,530 mappings that Linux gives a process.
+pub const MAX_ACTIVE_TASKS: usize = 16_384;
 
 /// A task could not be admitted by its executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

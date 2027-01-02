@@ -134,3 +134,8 @@
 - [ ] 18.2 Answer on the thread that received the request, and send what needs the program to it; verify that the answers and a shared counter stay exact under load.
 - [ ] 18.3 Measure against the previous server and choose the number of threads.
 - [ ] 18.4 Run the full suite and `openspec validate --strict`.
+
+## 19. Thousands of connections
+
+- [ ] 19.1 Keep 8,000 connections open, with 16,384 tasks and timers; verify that 4,000 waiting requests get their answers.
+- [ ] 19.2 Measure the memory of an open connection.

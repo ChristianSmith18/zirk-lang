@@ -31,10 +31,10 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Handlers running at the same time in a server that does not say how many: as
 /// many as its connections. One that waits holds memory and no processor.
-pub(crate) const DEFAULT_HANDLERS: usize = 1_024;
+pub(crate) const DEFAULT_HANDLERS: usize = MOST_AT_ONCE as usize;
 /// The most connections, and the most handlers, that a server may ask for. Each
 /// connection takes up to two of the tasks that a program may have.
-pub(crate) const MOST_AT_ONCE: u64 = 1_024;
+pub(crate) const MOST_AT_ONCE: u64 = 8_000;
 
 /// Requests that the HTTP/2 connections of a server may hand over at the same
 /// time, when it runs fewer handlers. Each one takes up to two tasks.
@@ -124,6 +124,9 @@ fn is_live(task: TaskId) -> bool {
     !crate::executor::task_is_terminal(task)
 }
 
+/// Connections that are looked at for each new one.
+const FEW_TASKS: usize = 64;
+
 /// Releases finished connection tasks.
 fn reap(tasks: &mut Vec<TaskId>) {
     tasks.retain(|&task| {
@@ -196,7 +199,9 @@ pub(crate) fn leave_handler_slot() {
 fn allow_open_files() {
     #[cfg(unix)]
     {
-        const ENOUGH: libc::rlim_t = 8192;
+        const ENOUGH: libc::rlim_t = 20_000;
+        // Some versions of macOS refuse more than this.
+        const LESS: libc::rlim_t = 10_240;
         static ASKED: std::sync::Once = std::sync::Once::new();
         ASKED.call_once(|| {
             let mut files = libc::rlimit {
@@ -209,10 +214,15 @@ fn allow_open_files() {
             {
                 return;
             }
-            files.rlim_cur = files.rlim_max.min(ENOUGH);
-            // SAFETY: the structure is valid. If the system refuses, the server
-            // goes on with the files that it had.
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files) };
+            let before = files.rlim_cur;
+            for asked in [ENOUGH, LESS] {
+                files.rlim_cur = files.rlim_max.min(asked).max(before);
+                // SAFETY: the structure is valid. If the system refuses, the
+                // server goes on with the files that it had.
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files) } == 0 {
+                    break;
+                }
+            }
         });
     }
 }
@@ -240,6 +250,9 @@ where
         crate::network_future::answer_on_reactors();
     }
     let mut tasks = Vec::new();
+    // Looking at every connection for each new one would take longer the more
+    // there are, so they are looked at once they doubled.
+    let mut look_at = FEW_TASKS;
     let budget = Budget::new(limits.max_accepted);
     let (phase, phase_updates) = tokio::sync::watch::channel(Phase::Open);
     let reuse = limits.reuse.then(|| Reuse {
@@ -261,7 +274,10 @@ where
     let mut failure = None;
     let mut cancelled = false;
     while !*shutdown.borrow() {
-        reap(&mut tasks);
+        if tasks.len() >= look_at.min(limits.max_connections) || limits.max_accepted != u64::MAX {
+            reap(&mut tasks);
+            look_at = (tasks.len() * 2).max(FEW_TASKS);
+        }
         // A kept connection returns the request it was promised, if it never
         // sends it, before its task ends.
         let refundable = limits.reuse && !tasks.is_empty();

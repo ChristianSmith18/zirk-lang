@@ -4417,7 +4417,7 @@ mod tests {
     }
 
     #[test]
-    fn task_quota_rejects_4097_and_reuses_capacity_after_terminal_completion() {
+    fn task_quota_rejects_one_more_and_reuses_capacity_after_terminal_completion() {
         let result = run(|| {
             for _ in 0..(crate::task::MAX_ACTIVE_TASKS - 1) {
                 try_spawn(|| 1).unwrap();
@@ -4426,7 +4426,7 @@ mod tests {
                 try_spawn(|| 2),
                 Err(crate::task::TaskAdmissionError::CapacityExceeded)
             );
-            // Let all 4095 children reach terminal state. Their outcomes may
+            // Let all the children reach terminal state. Their outcomes may
             // remain registered temporarily, but their active quota is free.
             yield_now();
             assert!(try_spawn(|| 3).is_ok());
@@ -6134,7 +6134,7 @@ mod tests {
                 |_ctx: ServiceContext| 0,
             )
             .unwrap();
-            // Simulate the 4,096-active-task boundary without allocating 4,095
+            // Simulate the boundary of active tasks without allocating all
             // coroutine stacks just to exercise the admission guard.
             with_exec(|exec| exec.active_tasks = crate::task::MAX_ACTIVE_TASKS);
             assert_eq!(
