@@ -2785,15 +2785,20 @@ mod tests {
         assert_eq!(zirk_rt_object_set(copy, key("name"), boxed_i64(7, 1)), 0);
         assert_eq!(zirk_rt_object_set(sealed, key("name"), boxed_i64(7, 1)), 1);
 
-        // Nothing holds the sealed ones, so their slots are given out again.
-        let old = (0..2_000)
+        // One that stays keeps its block in the heap. Nothing holds the sealed
+        // ones, so their slots are given out again.
+        let mut kept = plain_instance(&descriptor);
+        let old = (0..100)
             .map(|_| {
                 let object = plain_instance(&descriptor);
                 assert_eq!(zirk_rt_object_seal(object), 0);
                 object as usize
             })
             .collect::<std::collections::HashSet<_>>();
+        let mut roots = [(&raw mut kept).cast::<c_void>()];
+        unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
         crate::collector::test_support::collect_for_tests();
+        crate::collector::zirk_rt_pop_frame();
         let reused = (0..4_000)
             .map(|_| plain_instance(&descriptor))
             .filter(|object| old.contains(&(*object as usize)))
