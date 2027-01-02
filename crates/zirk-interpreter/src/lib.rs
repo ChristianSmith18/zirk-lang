@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 use zirk_diagnostics::{FileId, Span};
 use zirk_ir::{
-    BinaryOp, BlockId, FloatWidth, InstKind, IntWidth, IrType, Module, Nullable, ObjectLayout,
-    Operand, Terminator, UnaryOp, ValueId, verify,
+    BinaryOp, BlockId, FloatWidth, InstKind, IntWidth, IrType, Module, NetworkEntry, Nullable,
+    ObjectLayout, Operand, Terminator, UnaryOp, ValueId, verify,
 };
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 use zirk_runtime_core::display::REDACTED;
@@ -1272,6 +1272,19 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         name if name.starts_with("NetworkLocal") => "native local sockets",
         name if name.starts_with("NetworkTls") => "native TLS sockets",
         name if name.starts_with("NetworkTcp") => "native TCP sockets",
+        "NetworkOperation"
+            if matches!(
+                kind,
+                InstKind::NetworkOperation {
+                    entry: NetworkEntry::HttpCookies
+                        | NetworkEntry::HttpClient
+                        | NetworkEntry::HttpServer,
+                    ..
+                }
+            ) =>
+        {
+            "native HTTP transport"
+        }
         name if name.starts_with("Http") => "native HTTP transport",
         "TimerSleep" => "timers",
         "ResourceTransfer" => "resource transfer",
