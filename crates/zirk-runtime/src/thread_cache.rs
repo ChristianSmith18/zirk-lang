@@ -7,10 +7,10 @@
 //! servers. Linux with glibc does this by itself, and musl has mimalloc.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::UnsafeCell;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Sizes up to this go by steps of [`STEP`]; above, by powers of two.
 const STEPPED: usize = 1024;
@@ -45,33 +45,16 @@ struct Kept {
 
 struct Cache {
     kept: [Kept; CLASSES],
-    state: State,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum State {
-    New,
-    /// The end of the thread returns what it keeps.
-    InUse,
-    /// The thread is ending, and keeps nothing more.
-    Ended,
-}
+/// What a thread has instead of a cache once it is ending.
+const ENDED: *mut Cache = std::ptr::without_provenance_mut(1);
 
 thread_local! {
-    // Without a destructor: registering one allocates.
-    static CACHE: UnsafeCell<Cache> = const {
-        UnsafeCell::new(Cache {
-            kept: [Kept { first: null_mut(), count: 0 }; CLASSES],
-            state: State::New,
-        })
-    };
-}
-
-/// Runs `f` with this thread's cache. `f` must not allocate.
-#[inline]
-fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
-    // SAFETY: only this thread has it, and `f` does not come back here.
-    CACHE.with(|cache| f(unsafe { &mut *cache.get() }))
+    /// Null until the thread frees something. The cache itself is memory of the
+    /// system, as this variable is gone when [`end`] runs. It has no
+    /// destructor: registering one allocates.
+    static CACHE: Cell<*mut Cache> = const { Cell::new(null_mut()) };
 }
 
 impl Cache {
@@ -88,58 +71,103 @@ impl Cache {
         Some(piece)
     }
 
-    /// Whether the piece stays here.
+    /// Whether the piece stays here. What it held is erased, as the system does.
     ///
     /// # Safety
-    /// `piece` must be a piece of this class that nothing uses.
+    /// `piece` must be a piece of this class that nothing uses, of which `used`
+    /// bytes were used.
     #[inline]
-    unsafe fn keep(&mut self, piece: *mut u8, class: usize, size: usize) -> bool {
-        if self.state != State::InUse && !self.start() {
-            return false;
-        }
+    unsafe fn keep(&mut self, piece: *mut u8, class: usize, size: usize, used: usize) -> bool {
         let kept = &mut self.kept[class];
+        if piece == kept.first {
+            // Freed twice in a row: going on would give it to two owners.
+            std::process::abort();
+        }
         if kept.count != 0 && (kept.count + 1) * size > MOST_BYTES {
             return false;
         }
         // SAFETY: every piece has room for an address, and is aligned for it.
-        unsafe { piece.cast::<*mut u8>().write(kept.first) };
+        unsafe {
+            piece.write_bytes(0, used);
+            piece.cast::<*mut u8>().write(kept.first);
+        }
         kept.first = piece;
         kept.count += 1;
         true
     }
+}
 
-    /// Asks the system to call [`end`] when the thread ends.
-    #[cold]
-    fn start(&mut self) -> bool {
-        static KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
-        if self.state == State::Ended {
-            return false;
-        }
-        let key = KEY.get_or_init(|| {
-            let mut key = 0;
-            // SAFETY: `end` is valid for the whole run of the program.
-            (unsafe { libc::pthread_key_create(&raw mut key, Some(end)) } == 0).then_some(key)
-        });
-        let this: *const Self = self;
-        // SAFETY: the key exists. Any address but null makes the system call.
-        let started =
-            key.is_some_and(|key| unsafe { libc::pthread_setspecific(key, this.cast()) } == 0);
-        self.state = if started { State::InUse } else { State::Ended };
-        started
+/// This thread's cache, made when it first frees something. None once the
+/// thread is ending.
+#[inline]
+fn cache() -> Option<*mut Cache> {
+    match CACHE.get() {
+        ENDED => None,
+        cache if cache.is_null() => start(),
+        cache => Some(cache),
     }
 }
 
-/// Returns everything that the thread keeps.
-unsafe extern "C" fn end(_: *mut c_void) {
-    with_cache(|cache| {
-        cache.state = State::Ended;
-        for class in 0..CLASSES {
-            while let Some(piece) = cache.take(class) {
-                // SAFETY: every piece came from `System` with this layout.
-                unsafe { System.dealloc(piece, layout_of(class)) };
+/// Makes this thread's cache, and asks the system to call [`end`] with it.
+#[cold]
+fn start() -> Option<*mut Cache> {
+    CACHE.set(ENDED);
+    let key = key()?;
+    let layout = Layout::new::<Cache>();
+    // SAFETY: a cache of zeros is empty. The key exists.
+    unsafe {
+        let cache = System.alloc_zeroed(layout).cast::<Cache>();
+        if cache.is_null() {
+            return None;
+        }
+        if libc::pthread_setspecific(key, cache.cast()) != 0 {
+            System.dealloc(cache.cast(), layout);
+            return None;
+        }
+        CACHE.set(cache);
+        Some(cache)
+    }
+}
+
+/// The key under which the system keeps the cache of each thread. It is made
+/// without a lock, as waiting for one may allocate.
+fn key() -> Option<libc::pthread_key_t> {
+    /// One more than the key, or zero.
+    static KEY: AtomicU64 = AtomicU64::new(0);
+    let made = KEY.load(Ordering::Acquire);
+    if made != 0 {
+        return Some(made - 1);
+    }
+    let mut key = 0;
+    // SAFETY: `end` is valid for the whole run of the program.
+    if unsafe { libc::pthread_key_create(&raw mut key, Some(end)) } != 0 {
+        return None;
+    }
+    match KEY.compare_exchange(0, key + 1, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(key),
+        Err(made) => {
+            // SAFETY: nobody else has seen this key.
+            unsafe { libc::pthread_key_delete(key) };
+            Some(made - 1)
+        }
+    }
+}
+
+/// Returns everything that the thread kept, and its cache.
+unsafe extern "C" fn end(cache: *mut c_void) {
+    CACHE.set(ENDED);
+    let cache = cache.cast::<Cache>();
+    for class in 0..CLASSES {
+        // SAFETY: the thread does not use its cache any more, and every piece
+        // came from `System` with this layout.
+        unsafe {
+            while let Some(piece) = (*cache).take(class) {
+                System.dealloc(piece, layout_of(class));
             }
         }
-    });
+    }
+    // SAFETY: `start` made it with this layout.
+    unsafe { System.dealloc(cache.cast(), Layout::new::<Cache>()) };
 }
 
 fn layout_of(class: usize) -> Layout {
@@ -157,15 +185,23 @@ pub(crate) struct ThreadCache;
 // SAFETY: a piece is as large as its class, which `layout` alone decides, so
 // whoever frees it finds the same class. Everything else is the system's.
 //
-// None is inlined, or every program would grow with each place that allocates.
+// None is inlined. A task may go on in another thread, so the address of the
+// thread's variables must be looked up in every call; and every program would
+// grow with each place that allocates.
 unsafe impl GlobalAlloc for ThreadCache {
     #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some((class, _)) = class_of(layout) else {
             return unsafe { System.alloc(layout) };
         };
-        with_cache(|cache| cache.take(class))
-            .unwrap_or_else(|| unsafe { System.alloc(layout_of(class)) })
+        let cache = CACHE.get();
+        if !cache.is_null() && cache != ENDED {
+            // SAFETY: only this thread uses its cache, one call at a time.
+            if let Some(piece) = unsafe { (*cache).take(class) } {
+                return piece;
+            }
+        }
+        unsafe { System.alloc(layout_of(class)) }
     }
 
     #[inline(never)]
@@ -173,7 +209,10 @@ unsafe impl GlobalAlloc for ThreadCache {
         let Some((class, size)) = class_of(layout) else {
             return unsafe { System.dealloc(piece, layout) };
         };
-        if !with_cache(|cache| unsafe { cache.keep(piece, class, size) }) {
+        // SAFETY: as in `alloc`.
+        let kept = cache()
+            .is_some_and(|cache| unsafe { (*cache).keep(piece, class, size, layout.size()) });
+        if !kept {
             unsafe { System.dealloc(piece, layout_of(class)) };
         }
     }
@@ -255,32 +294,36 @@ mod tests {
         }
     }
 
+    fn kept(class: usize) -> usize {
+        cache().map_or(0, |cache| unsafe { (*cache).kept[class].count })
+    }
+
     #[test]
-    fn a_thread_keeps_a_bounded_amount_and_returns_it() {
-        std::thread::spawn(|| {
-            let layout = Layout::from_size_align(512, 8).unwrap();
-            let (class, size) = class_of(layout).unwrap();
-            let pieces: Vec<_> = (0..1000)
-                .map(|_| unsafe { ThreadCache.alloc(layout) })
-                .collect();
-            for &piece in &pieces {
-                unsafe { ThreadCache.dealloc(piece, layout) };
+    fn a_thread_keeps_a_bounded_amount() {
+        let layout = Layout::from_size_align(512, 8).unwrap();
+        let (class, size) = class_of(layout).unwrap();
+        let pieces: Vec<_> = (0..1000)
+            .map(|_| unsafe { ThreadCache.alloc(layout) })
+            .collect();
+        for piece in pieces {
+            unsafe { ThreadCache.dealloc(piece, layout) };
+        }
+        assert_eq!(kept(class), MOST_BYTES / size);
+    }
+
+    #[test]
+    fn what_a_freed_piece_held_is_erased() {
+        for size in [48, 200, 900, 2048, 8192, 20_000] {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            unsafe {
+                let piece = ThreadCache.alloc(layout);
+                piece.write_bytes(b's', size);
+                ThreadCache.dealloc(piece, layout);
+                let again = ThreadCache.alloc(layout);
+                assert_eq!(again, piece);
+                assert!((8..size).all(|at| again.add(at).read() == 0));
+                ThreadCache.dealloc(again, layout);
             }
-            let count = with_cache(|cache| cache.kept[class].count);
-            assert_eq!(count, MOST_BYTES / size);
-            unsafe { end(null_mut()) };
-            assert!(with_cache(|cache| cache
-                .kept
-                .iter()
-                .all(|kept| kept.count == 0)));
-            // What is freed later goes straight to the system.
-            drop(Box::new([0_u64; 64]));
-            assert!(with_cache(|cache| cache
-                .kept
-                .iter()
-                .all(|kept| kept.count == 0)));
-        })
-        .join()
-        .unwrap();
+        }
     }
 }
