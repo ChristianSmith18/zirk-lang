@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 use zirk_runtime_core::json::JsonLimits;
 use zirk_runtime_core::json_tape::{self, Block, Rows, Tape};
-use zirk_runtime_core::json_text::Writer;
+use zirk_runtime_core::json_text::{BLOCK, Blocks, Plain, RecordPart, RecordValue, Writer};
 
 use crate::object::{
     JSON_ROWS_TAG, JSON_TAPE_TAG, dynamic_from_tape, dynamic_json_text, dynamic_payload,
@@ -457,6 +457,58 @@ pub unsafe extern "C" fn zirk_rt_json_write_float(writer: *mut c_void, value: f6
 pub unsafe extern "C" fn zirk_rt_json_write_text(writer: *mut c_void, text: *mut c_void) -> i32 {
     let text = unsafe { (*crate::string::payload_ptr(text)).as_str() };
     unsafe { write(writer, |writer| writer.string(text)) }
+}
+
+/// A part of a record as the compiler lays it out.
+#[repr(C)]
+pub struct JsonPart {
+    text: *const [u8; BLOCK],
+    length: u32,
+    fixed: RecordPart,
+}
+
+const _: () = assert!(std::mem::size_of::<JsonPart>() == 16);
+
+/// Writes what the compiler joined: the texts of `parts`, and after each one
+/// that has a value the next of `values`.
+///
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic, and `parts` have `count` parts
+/// with text, which is UTF-8 in whole blocks. `values` must have a word for each value of them, which is a live
+/// String if the part says it is text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_record(
+    writer: *mut c_void,
+    parts: *const JsonPart,
+    count: u64,
+    values: *const u64,
+) -> i32 {
+    use RecordValue as Kind;
+    let record = |writer: &mut Writer| {
+        let mut values = values;
+        for part in unsafe { std::slice::from_raw_parts(parts, count as usize) } {
+            let length = part.length as usize;
+            let blocks = unsafe { std::slice::from_raw_parts(part.text, length.div_ceil(BLOCK)) };
+            let text = Blocks { blocks, length };
+            let value = (part.fixed.value != 0).then(|| unsafe {
+                let word = *values;
+                values = values.add(1);
+                match part.fixed.value {
+                    kind if kind == Kind::Boolean as u8 => Plain::Boolean(word != 0),
+                    kind if kind == Kind::Signed as u8 => Plain::Signed(word as i64),
+                    kind if kind == Kind::Unsigned as u8 => Plain::Unsigned(word),
+                    kind if kind == Kind::Float as u8 => Plain::Float(f64::from_bits(word)),
+                    kind if kind == Kind::Text as u8 => {
+                        let text = crate::string::payload_ptr(word as usize as *mut c_void);
+                        Plain::Text((*text).as_str())
+                    }
+                    _ => Plain::Null,
+                }
+            });
+            writer.part(text, part.fixed, value);
+        }
+    };
+    unsafe { write(writer, record) }
 }
 
 /// Writes a value of any other type.

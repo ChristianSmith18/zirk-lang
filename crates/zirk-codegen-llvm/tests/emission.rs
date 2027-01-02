@@ -3295,3 +3295,47 @@ fn a_job_handle_dropped_where_it_is_created_is_discarded() {
     );
     assert!(!held.contains(&call), "{held}");
 }
+
+#[test]
+fn a_codec_writes_a_plain_object_with_one_call() {
+    let ir = llvm_ir(
+        "import { JSON, JSONCodec, JsonConversionError } from std.json;\n\
+         class Item implements JSONCodec<Item> {\n\
+             id: Int32;\n\
+             name: String;\n\
+             done: Boolean;\n\
+             construct(id: Int32, name: String, done: Boolean) {\n\
+                 this.id = id;\n\
+                 this.name = name;\n\
+                 this.done = done;\n\
+             }\n\
+         }\n\
+         fn main(): Void {\n\
+             inmut item: Item = Item(1, \"a\", true);\n\
+             try {\n\
+                 stdout.println(JSON.encode(item, item));\n\
+             } catch JsonConversionError(error) { stdout.println(error.message()); }\n\
+         }\n\
+         main();\n",
+    );
+    let start = ir
+        .lines()
+        .position(|line| line.starts_with("define") && line.contains("Item$static$__encode_into"))
+        .expect("the codec writes into a document");
+    let body: Vec<_> = ir
+        .lines()
+        .skip(start)
+        .take_while(|line| *line != "}")
+        .filter(|line| line.contains("@zirk_rt_json_write"))
+        .collect();
+    assert_eq!(body.len(), 1, "{body:?}");
+    assert!(body[0].contains("@zirk_rt_json_write_record"), "{body:?}");
+    for text in [
+        r#"{\22id\22:"#,
+        r#",\22name\22:"#,
+        r#",\22done\22:"#,
+        "c\"}\"",
+    ] {
+        assert!(ir.contains(text), "{text}");
+    }
+}
