@@ -13752,7 +13752,7 @@ mod tests {
                         headers,
                         body: Vec::new(),
                         body_stream: None,
-                        body_producer: crate::http_api::take_http_server_producer(handle),
+                        body_producer: crate::http_api::take_http_server_producer(handle).ok(),
                         protocol: HttpProtocolVersion::Unknown,
                     }
                 };
