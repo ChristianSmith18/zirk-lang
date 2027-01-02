@@ -335,7 +335,10 @@ fn can_ask(input_is_terminal: bool, errors_are_terminal: bool) -> bool {
 }
 
 fn request_resource_for(identity: &str, capability: &str, resource: &str) -> bool {
-    if !is_canonical_resource(capability, resource)
+    // Only a manifest names an origin for a private network.
+    let only_named = capability == "network.connect" && private_origin(resource).is_some();
+    if only_named
+        || !is_canonical_resource(capability, resource)
         || reaches_approval_store(capability, resource, None)
     {
         let requester = requester_text(identity);
@@ -2258,6 +2261,35 @@ mod tests {
         };
         assert!(filesystem_operation_scope_contains(&subtree, &child));
         assert!(!filesystem_operation_scope_contains(&subtree, &sibling));
+    }
+
+    #[test]
+    fn only_a_manifest_names_an_origin_for_a_private_network() {
+        let requester = "test.private.names";
+        let named = "private tcp://db:5432";
+        change_live_scopes(|scopes| {
+            add_scope(scopes.of_mut(requester), "network.connect", named);
+        });
+        // The operation has the name of the origin, even with that approval.
+        assert!(!request_resource_for(requester, "network.connect", named));
+        let scopes = PermissionScopes::default();
+        assert!(!holds_declared(
+            &scopes,
+            requester,
+            "network.connect",
+            named
+        ));
+        let mut plain = ResourceScopes::default();
+        add_scope(&mut plain, "network.connect", "tcp://db:5432");
+        assert!(!scope_contains(&plain, "network.connect", named));
+        let mut private = ResourceScopes::default();
+        add_scope(&mut private, "network.connect", named);
+        assert!(scope_contains(&private, "network.connect", "tcp://db:5432"));
+        assert!(!scope_contains(
+            &private,
+            "network.connect",
+            "tcp://db:5433"
+        ));
     }
 
     #[test]

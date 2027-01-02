@@ -3213,6 +3213,36 @@ mod tests {
     }
 
     #[test]
+    fn a_private_answer_in_the_cache_is_only_for_who_named_it() {
+        let host = "zirk-private-cache-check.example";
+        let origin = format!("tcp://{host}:5432");
+        let grant = |resource: String| {
+            Arc::new(EffectiveNetworkGrant::from_verified_scopes([resource], []).unwrap())
+        };
+        let private = grant(format!("private {origin}"));
+        let plain = grant(origin.clone());
+        let answer: Vec<SocketAddr> = vec!["10.0.0.5:5432".parse().unwrap()];
+        assert_eq!(
+            validate_and_cache_dns_answers(host, 5432, &origin, answer.clone(), &private),
+            Ok(())
+        );
+        assert_eq!(cached_dns(host, 5432), Some(answer));
+        let outcome = Executor::new().run_with_root(move || {
+            let second = Duration::from_secs(1);
+            assert_eq!(
+                resolve_origin(&origin, plain, second),
+                Err(NetworkTransportError::AddressNotAllowed)
+            );
+            assert_eq!(
+                resolve_origin(&origin, private, second).unwrap(),
+                ["10.0.0.5"]
+            );
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
     fn public_dns_resolution_requires_exact_origin_and_returns_validated_ip_literals() {
         let denied = EffectiveNetworkGrant::from_verified_scopes([], []).unwrap();
         assert_eq!(
