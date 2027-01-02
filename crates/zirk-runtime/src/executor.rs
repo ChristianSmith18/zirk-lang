@@ -34,8 +34,8 @@ use crate::context::{self, TaskContext};
 use crate::failure::fatal;
 use crate::services::{ServiceContext, ServiceError, ServiceId, ServiceState, ServiceSupervisor};
 use crate::task::{
-    CleanupState, ScopeId, ScopeMode, ScopeRegistry, TaskControlBlock, TaskId, TaskOutcome,
-    TaskRegistry, TaskState, WaitReason,
+    CleanupState, IdMap, IdSet, ScopeId, ScopeMode, ScopeRegistry, TaskControlBlock, TaskId,
+    TaskOutcome, TaskRegistry, TaskState, WaitReason,
 };
 
 /// Stack size for the root task — it runs the program's `main`, which used to
@@ -111,7 +111,7 @@ const NETWORK_WAITER_CAPACITY: usize = crate::task::MAX_ACTIVE_TASKS;
 struct NetworkWaiters {
     /// A server has one for each open connection, and looks for one of them at
     /// every event.
-    waiting: HashSet<(u64, TaskId)>,
+    waiting: IdSet<(u64, TaskId)>,
     wakeups: Vec<(u64, TaskId)>,
 }
 
@@ -511,7 +511,7 @@ pub struct Executor {
     registry: TaskRegistry,
     scopes: ScopeRegistry,
     ready: VecDeque<TaskId>,
-    any_waiters: HashMap<TaskId, Vec<TaskId>>,
+    any_waiters: IdMap<TaskId, Vec<TaskId>>,
     next_completion_sequence: u64,
     /// Non-terminal tasks, independent of terminal outcomes retained in registry.
     active_tasks: usize,
@@ -530,13 +530,13 @@ pub struct Executor {
     // Shared separately so completion delivery can call into the supervisor
     // after releasing the executor's mutable borrow.
     background: std::sync::Arc<BackgroundSupervisor>,
-    background_tasks: HashMap<TaskId, BackgroundJobId>,
+    background_tasks: IdMap<TaskId, BackgroundJobId>,
     pending_background_failures: VecDeque<PendingBackgroundFailure>,
     background_delivery_active: bool,
     background_error_handler: Option<ManagedBackgroundErrorHandler>,
-    background_handler_tasks: HashMap<TaskId, PendingBackgroundFailure>,
-    background_handler_failures: HashMap<TaskId, usize>,
-    started_tasks: HashSet<TaskId>,
+    background_handler_tasks: IdMap<TaskId, PendingBackgroundFailure>,
+    background_handler_failures: IdMap<TaskId, usize>,
+    started_tasks: IdSet<TaskId>,
     next_background_job: u64,
     background_shutdown_grace: Duration,
     background_shutdown_deadline: Option<Instant>,
@@ -548,7 +548,7 @@ pub struct Executor {
     servers: Vec<(u64, tokio::sync::watch::Sender<bool>)>,
     services: ServiceSupervisor,
     service_callbacks: HashMap<ServiceId, ServiceCallback>,
-    service_tasks: HashMap<TaskId, ServiceId>,
+    service_tasks: IdMap<TaskId, ServiceId>,
     service_task_ids: HashMap<ServiceId, TaskId>,
     service_drain: VecDeque<ServiceId>,
     /// The task building the text of the queued failure.
@@ -661,7 +661,7 @@ impl Executor {
             registry: TaskRegistry::new(),
             scopes: ScopeRegistry::new(),
             ready: VecDeque::new(),
-            any_waiters: HashMap::new(),
+            any_waiters: IdMap::default(),
             next_completion_sequence: 0,
             active_tasks: 0,
             reclaimable: Vec::new(),
@@ -674,13 +674,13 @@ impl Executor {
                 BACKGROUND_JOB_CAPACITY,
                 on_error,
             )),
-            background_tasks: HashMap::new(),
+            background_tasks: IdMap::default(),
             pending_background_failures: VecDeque::new(),
             background_delivery_active: false,
             background_error_handler: None,
-            background_handler_tasks: HashMap::new(),
-            background_handler_failures: HashMap::new(),
-            started_tasks: HashSet::new(),
+            background_handler_tasks: IdMap::default(),
+            background_handler_failures: IdMap::default(),
+            started_tasks: IdSet::default(),
             next_background_job: 1,
             background_shutdown_grace,
             background_shutdown_deadline: None,
@@ -689,7 +689,7 @@ impl Executor {
             servers: Vec::new(),
             services: ServiceSupervisor::new(),
             service_callbacks: HashMap::new(),
-            service_tasks: HashMap::new(),
+            service_tasks: IdMap::default(),
             service_task_ids: HashMap::new(),
             service_drain: VecDeque::new(),
             background_report_task: None,

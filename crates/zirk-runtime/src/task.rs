@@ -34,6 +34,36 @@ pub struct TaskId {
     generation: u32,
 }
 
+/// Hashes the identifiers that the runtime gives out in order. No one outside
+/// the program chooses them, so they need no protection against a chosen set of
+/// them that collides, and several are looked up at every turn of a task.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+pub(crate) type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<IdHasher>>;
+pub(crate) type IdMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(29) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// A generational reference to one structured-concurrency scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId {
@@ -546,6 +576,26 @@ mod tests {
 
     fn dummy() -> TaskContext {
         spawn_default(|_s| 0)
+    }
+
+    #[test]
+    fn consecutive_ids_hash_apart() {
+        use std::hash::BuildHasher;
+        let build = std::hash::BuildHasherDefault::<IdHasher>::default();
+        // A table picks the place with the low bits and compares the high ones.
+        for bits in [|hash: u64| hash & 0xfff, |hash: u64| hash >> 52] {
+            let places = (0..4096)
+                .map(|index| {
+                    let id = TaskId {
+                        index,
+                        generation: 3,
+                    };
+                    bits(build.hash_one((1_u64, id)))
+                })
+                .collect::<std::collections::HashSet<_>>();
+            // A random choice fills 63 % of them.
+            assert!(places.len() > 2300, "{}", places.len());
+        }
     }
 
     #[test]

@@ -12,8 +12,10 @@
 //! `openspec/changes/fase-5-executor-core/design.md` D6.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 use std::time::{Duration as StdDuration, Instant};
+
+use crate::task::IdSet;
 
 /// Maximum number of active timers per executor.
 pub const MAX_ACTIVE_TIMERS: usize = crate::task::MAX_ACTIVE_TASKS;
@@ -79,12 +81,12 @@ impl Eq for Entry {}
 #[derive(Default)]
 pub struct TimerService {
     heap: BinaryHeap<Entry>,
-    active: HashSet<TimerId>,
+    active: IdSet<TimerId>,
     /// Reservations held by active Timer.after/every jobs.
     reserved: usize,
     /// Active heap entries currently using one of those reservations.
-    active_reserved: HashSet<TimerId>,
-    cancelled: HashSet<TimerId>,
+    active_reserved: IdSet<TimerId>,
+    cancelled: IdSet<TimerId>,
     next_id: u64,
     /// Live (armed, not yet fired or cancelled) timer count.
     live: usize,
