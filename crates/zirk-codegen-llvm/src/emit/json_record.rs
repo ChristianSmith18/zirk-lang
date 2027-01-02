@@ -82,7 +82,7 @@ impl Records {
                         continue;
                     }
                     group.writes.push(position);
-                    if group.parts.len() == MOST_PARTS {
+                    if group.parts.len() == MOST_PARTS && !group.unfinished {
                         group.end(&mut records);
                     }
                 }
@@ -281,5 +281,154 @@ impl Group {
             let parts = group.parts;
             records.last.insert(*last, Record { writer, parts });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir::{InstKind, JsonTapeOp as Op};
+
+    /// Builds the instructions of a block. The writer waits in the first local.
+    #[derive(Default)]
+    struct Code {
+        instructions: Vec<ir::Instruction>,
+        strings: Vec<String>,
+    }
+
+    impl Code {
+        fn add(&mut self, kind: InstKind) -> ir::Operand {
+            let value = ir::ValueId(self.instructions.len() as u32);
+            self.instructions.push(ir::Instruction {
+                result: Some(value),
+                kind,
+                ty: ir::IrType::Void,
+                span: zirk_diagnostics::Span::new(0, 0),
+            });
+            ir::Operand(value)
+        }
+
+        fn write(&mut self, op: Op, value: Option<ir::Operand>) -> usize {
+            let writer = self.add(InstKind::Load(ir::SlotId(0)));
+            let operands = [Some(writer), value].into_iter().flatten().collect();
+            self.add(InstKind::JsonTape { op, operands });
+            self.instructions.len() - 1
+        }
+
+        /// As a call leaves its argument: in a local, from where it is read.
+        fn edge(&mut self, op: Op) -> usize {
+            let flag = self.add(InstKind::ConstBool(true));
+            self.add(InstKind::Store(ir::SlotId(1), flag));
+            let flag = self.add(InstKind::Load(ir::SlotId(1)));
+            self.write(op, Some(flag))
+        }
+
+        fn key(&mut self, name: &str) -> usize {
+            self.strings.push(name.into());
+            let name = InstKind::ConstString(ir::StringId(self.strings.len() as u32 - 1));
+            let name = self.add(name);
+            self.write(Op::WriteKey, Some(name))
+        }
+
+        fn number(&mut self) -> usize {
+            let number = self.add(InstKind::ConstInt(1));
+            self.write(Op::WriteSigned, Some(number))
+        }
+
+        fn records(self) -> Records {
+            let literals = (self.instructions.iter())
+                .filter(|it| matches!(it.kind, InstKind::ConstString(_)))
+                .filter_map(|it| it.result)
+                .collect();
+            let block = ir::Block {
+                id: ir::BlockId(0),
+                instructions: self.instructions,
+                terminator: None,
+            };
+            Records::of(&block, &self.strings, &literals)
+        }
+    }
+
+    fn texts(record: &Record) -> Vec<(&str, [u8; 4])> {
+        let parts = record.parts.iter();
+        parts
+            .map(|part| {
+                let fixed = part.fixed;
+                let fixed = [fixed.separates, fixed.closes, fixed.opens, fixed.value];
+                (part.text.as_str(), fixed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_writes_of_a_plain_object_are_one() {
+        let mut code = Code::default();
+        let first = code.edge(Op::WriteOpen);
+        code.key("id");
+        code.number();
+        code.key("a \"b\"");
+        code.edge(Op::WriteOpen);
+        code.edge(Op::WriteClose);
+        code.key("none");
+        code.write(Op::WriteNull, None);
+        let last = code.edge(Op::WriteClose);
+        let records = code.records();
+        assert!(matches!(records.at(first), Some(None)));
+        assert!(records.at(first - 1).is_none());
+        let record = records.at(last).flatten().expect("one record");
+        let signed = RecordValue::Signed as u8;
+        assert_eq!(
+            texts(record),
+            [
+                ("{\"id\":", [1, 0, 1, signed]),
+                (",\"a \\\"b\\\"\":{", [0, 0, 1, 0]),
+                ("},\"none\":", [0, 1, 0, RecordValue::Null as u8]),
+                ("}", [0, 1, 0, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_joins_what_another_instruction_separates() {
+        let mut code = Code::default();
+        code.edge(Op::WriteOpen);
+        let before = code.key("id");
+        code.add(InstKind::SafepointPoll);
+        let alone = code.number();
+        code.add(InstKind::SafepointPoll);
+        // Another writer, in the local of the first one.
+        code.key("a");
+        let of_the_first = code.number();
+        let other = code.add(InstKind::ConstInt(0));
+        code.add(InstKind::Store(ir::SlotId(0), other));
+        code.key("b");
+        let of_the_second = code.number();
+        // A result that is read keeps its call.
+        let read = code.number();
+        code.add(InstKind::Keep(ir::Operand(ir::ValueId(read as u32))));
+        let records = code.records();
+        assert!(records.at(before).flatten().is_some());
+        assert!(records.at(alone).is_none());
+        for last in [of_the_first, of_the_second] {
+            let record = records.at(last).flatten().expect("one for each writer");
+            assert_eq!(record.parts.len(), 1);
+        }
+        assert!(records.at(read).is_none());
+    }
+
+    #[test]
+    fn a_long_object_is_written_in_several_records() {
+        let mut code = Code::default();
+        code.edge(Op::WriteOpen);
+        let mut last = 0;
+        for _ in 0..MOST_PARTS + 1 {
+            code.key("n");
+            last = code.number();
+        }
+        let records = code.records();
+        assert_eq!(records.last.len(), 2);
+        let rest = records.at(last).flatten().expect("the rest");
+        // A comma goes first if the document asks for it.
+        assert_eq!(texts(rest), [("\"n\":", [1, 0, 0, 3])]);
     }
 }
