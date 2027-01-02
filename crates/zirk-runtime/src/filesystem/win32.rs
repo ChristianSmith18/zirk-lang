@@ -545,6 +545,22 @@ pub(super) fn create_private(
     )
 }
 
+/// The same for a file that whoever creates it reads and writes.
+pub(super) fn create_private_to_write(
+    parent: &Dir,
+    name: &OsStr,
+    security: &OwnerOnly,
+) -> Result<std::fs::File, FsError> {
+    open_at(
+        parent,
+        name,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE,
+        Some(&security.descriptor),
+    )
+}
+
 fn is_plain_directory(handle: &std::fs::File) -> Result<bool, FsError> {
     let info: AttributeTag = information(handle, FileAttributeTagInfo)?;
     Ok(info.attributes & FILE_ATTRIBUTE_DIRECTORY != 0

@@ -51,7 +51,7 @@ impl StoredFile {
             .to_str()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?
             .to_owned();
-        crate::filesystem::own_file(&spelling, &file.metadata()?);
+        crate::filesystem::own_file(&spelling, &file)?;
         Ok(Self {
             path,
             spelling,
@@ -249,6 +249,19 @@ mod tests {
         }
         drop(stored);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn another_file_in_its_place_is_not_taken_for_it() {
+        let stored = StoredFile::create(None).unwrap();
+        let path = stored.path().to_owned();
+        let is_own = || crate::filesystem::is_own_file("filesystem.read", &path);
+        assert!(is_own());
+        std::fs::rename(&path, format!("{path}.moved")).unwrap();
+        assert!(!is_own());
+        std::fs::write(&path, b"another").unwrap();
+        assert!(!is_own());
+        std::fs::remove_file(format!("{path}.moved")).unwrap();
     }
 
     #[test]
